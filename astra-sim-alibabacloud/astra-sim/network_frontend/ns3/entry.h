@@ -233,7 +233,7 @@ inline std::vector<Ptr<RdmaClient>> get_clients(
           0, // create a qp w/o message
           has_win ? (global_t == 1 ? maxBdp : pairBdp[n.Get(src)][n.Get(dst)]) : 0,
           global_t == 1 ? maxRtt : pairRtt[src][dst],
-          packet_spraying && src/gpus_per_server != dst/gpus_per_server,
+          (packet_spraying || source_routing) && src/gpus_per_server != dst/gpus_per_server,
           src,
           dst,
           !reuse);
