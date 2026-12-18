@@ -76,7 +76,7 @@ inline uint32_t fast_recovery_times = 5;
 inline std::string rate_ai, rate_hai, min_rate = "100Mb/s";
 inline std::string dctcp_rate_ai = "1000Mb/s";
 
-inline bool clamp_target_rate = false, l2_back_to_zero = false;
+inline bool clamp_target_rate = false;
 inline double error_rate_per_link = 0.0;
 inline uint32_t has_win = 1;
 inline uint32_t global_t = 1;
@@ -111,6 +111,8 @@ inline std::map<uint16_t, uint32_t> telemetry_switch_cardinality;
 inline bool reuse_qps = true;
 inline bool var_win = false, fast_react = true;
 inline bool rto = false;
+inline std::string retransmission_mode = "GO_BACK_N";
+inline const std::set<std::string> retransmission_modes = {"GO_BACK_N", "GO_BACK_ZERO", "SELECTIVE_REPEAT"};
 inline bool multi_rate = true;
 inline bool sample_feedback = false;
 inline double pint_log_base = 1.05;
@@ -1125,10 +1127,6 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
       uint32_t v;
       conf >> v;
       l2_ack_interval = v;
-    } else if (key.compare("L2_BACK_TO_ZERO") == 0) {
-      uint32_t v;
-      conf >> v;
-      l2_back_to_zero = v;
     } else if (key.compare("FLOW_FILE") == 0) {
       conf >> flow_file;
     } else if (key.compare("TRACE_FILE") == 0) {
@@ -1246,6 +1244,15 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
       uint32_t v;
       conf >> v;
       rto = v;
+    } else if (key.compare("RETRANSMISSION_MODE") == 0) {
+      conf >> retransmission_mode;
+      if (!retransmission_modes.count(retransmission_mode)) {
+        std::cerr << "RETRANSMISSION_MODE must be one of";
+        for (const auto& m : retransmission_modes)
+          std::cerr << " " << m;
+        std::cerr << ", got " << retransmission_mode << std::endl;
+        return false;
+      }
     } else if (key.compare("FAST_REACT") == 0) {
       uint32_t v;
       conf >> v;
@@ -1384,6 +1391,10 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
                  "without bound and cannot match a presimulation's flow list. Use "
                  "REUSE_QPS 1, or TELEMETRY_FLOW_KEY PAIR."
               << std::endl;
+  }
+  if (retransmission_mode == "GO_BACK_ZERO" && l2_chunk_size == 0) {
+    std::cerr << "RETRANSMISSION_MODE GO_BACK_ZERO needs L2_CHUNK_SIZE > 0" << std::endl;
+    return false;
   }
   if (expected_flow_hit_group_size == 0) {
     std::cout << "WARNING: EXPECTED_FLOW_HIT_GROUP_SIZE is 0, treating as 1 "
@@ -1698,12 +1709,12 @@ inline void SetupNetwork(
       rdmaHw->SetAttribute("MinRate", DataRateValue(DataRate(min_rate)));
       rdmaHw->SetAttribute("L2ChunkSize", UintegerValue(l2_chunk_size));
       rdmaHw->SetAttribute("L2AckInterval", UintegerValue(l2_ack_interval));
-      rdmaHw->SetAttribute("L2BackToZero", BooleanValue(l2_back_to_zero));
       rdmaHw->SetAttribute("VarWin", BooleanValue(var_win));
       rdmaHw->SetAttribute("RateBound", BooleanValue(rate_bound));
       rdmaHw->SetAttribute("NicCoalesceMethod", StringValue(nic_coalesce_method));
       rdmaHw->SetAttribute("NACKGenerationInterval", DoubleValue(nack_gen_interval));
       rdmaHw->SetAttribute("EnableRto", BooleanValue(rto));
+      rdmaHw->SetAttribute("RetransmissionMode", StringValue(retransmission_mode));
       rdmaHw->SetAttribute("SourceRouting", BooleanValue(source_routing));
       rdmaHw->SetSourceRouteCb(MakeCallback(&BuildSourceRoute));
       rdmaHw->SetAttribute("ExpectedFlowHitTracking", BooleanValue(expected_flow_hit_tracking));
