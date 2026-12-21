@@ -439,6 +439,7 @@ int main(const int argc, char* argv[]) {
   std::cout << "simulator run " << std::endl;
   Simulator::Stop(Seconds(2000000000));
   Simulator::Run();
+  ActiveMeasurement::Get().Finish();
   Simulator::Destroy();
   if (expected_flow_hit_tracking) {
     DumpExpectedFlowHits();

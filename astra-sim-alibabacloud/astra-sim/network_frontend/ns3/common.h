@@ -33,6 +33,7 @@
 #include <ns3/telemetry-header.h>
 #include <ns3/ppp-header.h>
 #include <ns3/pause-header.h>
+#include <ns3/active-measurement.h>
 
 #include <algorithm>
 #include <cmath>
@@ -42,7 +43,12 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <functional>
+#include <mutex>
+#include <tuple>
+#include <atomic>
 #include <set>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -144,6 +150,10 @@ inline uint32_t bw_mon_interval = 10000;
 inline uint32_t qlen_mon_interval = 10000;
 inline bool enable_monitor = false;
 inline uint64_t mon_start = 0, mon_end = 2100000000;
+
+inline string meas_output_file = "meas.csv";
+inline string meas_report_file = "meas_report.csv";
+inline string meas_run_name;
 
 inline string qlen_mon_file;
 inline string bw_mon_file;
@@ -1029,6 +1039,46 @@ inline bool validateRoutingEntries() {
   return false;
 }
 
+class FrontendMeasTopology : public MeasTopology {
+ public:
+  std::map<std::pair<uint32_t, uint32_t>, std::vector<std::vector<uint16_t>>> path_cache;
+
+  std::vector<std::vector<uint16_t>> Paths(uint32_t firstHop, uint32_t dstId) override {
+    auto key = std::make_pair(firstHop, dstId);
+    auto it = path_cache.find(key);
+    if (it != path_cache.end())
+      return it->second;
+    std::vector<std::vector<uint16_t>> out;
+    Ptr<Node> dst = NodeList::GetNode(dstId);
+    std::vector<uint16_t> cur{static_cast<uint16_t>(firstHop)};
+    std::function<void(Ptr<Node>)> dfs = [&](Ptr<Node> node) {
+      if (node == dst) {
+        out.push_back(cur);
+        return;
+      }
+      auto a = nextHop.find(node);
+      if (a == nextHop.end())
+        return;
+      auto b = a->second.find(dst);
+      if (b == a->second.end())
+        return;
+      for (Ptr<Node> nx : b->second) {
+        if (cur.size() >= SrHeader::maxSegments)
+          return;
+        cur.push_back(static_cast<uint16_t>(nx->GetId()));
+        dfs(nx);
+        cur.pop_back();
+      }
+    };
+    if (firstHop != dstId)
+      dfs(NodeList::GetNode(firstHop));
+    path_cache[key] = out;
+    return out;
+  }
+};
+
+inline FrontendMeasTopology meas_topology;
+
 inline void TakeDownLink(NodeContainer n, Ptr<Node> a, Ptr<Node> b) {
   if (!nbr2if[a][b].up) {
     return;
@@ -1036,6 +1086,10 @@ inline void TakeDownLink(NodeContainer n, Ptr<Node> a, Ptr<Node> b) {
   nbr2if[a][b].up = nbr2if[b][a].up = false;
   nextHop.clear();
   CalculateRoutes(n);
+  {
+    std::lock_guard<std::mutex> g(ActiveMeasurement::Get().m_mutex);
+    meas_topology.path_cache.clear();
+  }
 	for (uint32_t i = 0; i < n.GetN(); i++) {
 		if (n.Get(i)->GetNodeType() == 1) {
 		  DynamicCast<SwitchNode>(n.Get(i))->ClearTable();
@@ -1087,6 +1141,7 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
     return false;
   }
   topology_file = network_topo;
+  meas_run_name = run_name;
   while (!conf.eof()) {
     std::string key;
     conf >> key;
@@ -1341,6 +1396,63 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
       conf >> bw_mon_interval;
     } else if (key.compare("QLEN_MON_INTERVAL") == 0) {
       conf >> qlen_mon_interval;
+    } else if (key.compare("ACTIVE_MEASUREMENT") == 0) {
+      std::string v;
+      conf >> v;
+      auto& c = ActiveMeasurement::Get().cfg;
+      if (v == "OPP" || v == "OMNIPATH_PING")
+        c.type = MeasType::OPP;
+      else if (v == "NONE" || v == "0")
+        c.type = MeasType::NONE;
+      else {
+        std::cout << "ERROR: ACTIVE_MEASUREMENT must be NONE or OPP, got '" << v << "'"
+                  << std::endl;
+        exit(1);
+      }
+    } else if (key.compare("MEAS_START") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.startUs;
+    } else if (key.compare("MEAS_END") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.endUs;
+    } else if (key.compare("MEAS_PERIOD") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.periodUs;
+    } else if (key.compare("MEAS_OUTPUT_FILE") == 0) {
+      conf >> meas_output_file;
+    } else if (key.compare("MEAS_REPORT_FILE") == 0) {
+      conf >> meas_report_file;
+    } else if (key.compare("OPP_PROBE_SIZE") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.oppProbeSize;
+    } else if (key.compare("OPP_M_INTRA") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.oppMIntra;
+    } else if (key.compare("OPP_M_INTER") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.oppMInter;
+    } else if (key.compare("OPP_T_EXPIRE") == 0) {
+      uint64_t us;
+      conf >> us;
+      ActiveMeasurement::Get().cfg.oppTExpireNs = us * 1000;
+    } else if (key.compare("OPP_T_QDELAY") == 0) {
+      uint64_t us;
+      conf >> us;
+      ActiveMeasurement::Get().cfg.oppTQDelayNs = us * 1000;
+    } else if (key.compare("OPP_HOST_PROC_DELAY") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.oppHostDelayNs;
+    } else if (key.compare("OPP_IDLE_STOP") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.oppIdleStopUs;
+    } else if (key.compare("OPP_PAIRS") == 0) {
+      std::string line;
+      std::getline(conf, line);
+      for (char& ch : line)
+        if (ch < '0' || ch > '9')
+          ch = ' ';
+      std::istringstream iss(line);
+      uint32_t s, d;
+      while (iss >> s) {
+        if (!(iss >> d)) {
+          std::cout << "ERROR: OPP_PAIRS expects (src, dst) pairs, got trailing value " << s
+                    << std::endl;
+          exit(1);
+        }
+        ActiveMeasurement::Get().cfg.oppPairs.insert({s, d});
+      }
     } else if (key.compare("MULTI_RATE") == 0) {
       int v;
       conf >> v;
@@ -1392,6 +1504,14 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
                  "REUSE_QPS 1, or TELEMETRY_FLOW_KEY PAIR."
               << std::endl;
   }
+  {
+    auto& c = ActiveMeasurement::Get().cfg;
+    if (c.type != MeasType::NONE && !source_routing) {
+      std::cout << "ERROR: ACTIVE_MEASUREMENT needs SRv6 spraying (ENABLE_SOURCE_ROUTING 1): "
+                   "OPP probes every path with an explicit segment list." << std::endl;
+      exit(1);
+    }
+  }
   if (retransmission_mode == "GO_BACK_ZERO" && l2_chunk_size == 0) {
     std::cerr << "RETRANSMISSION_MODE GO_BACK_ZERO needs L2_CHUNK_SIZE > 0" << std::endl;
     return false;
@@ -1425,6 +1545,52 @@ inline void SetConfig() {
     printf("PINT bits: %d bytes: %d\n", Pint::get_n_bits(),
            Pint::get_n_bytes());
   }
+}
+
+
+inline void SetupActiveMeasurement() {
+  ActiveMeasurement& am = ActiveMeasurement::Get();
+  if (am.cfg.type == MeasType::NONE)
+    return;
+  meas_output_file = extend_output_file_name(meas_run_name, meas_output_file);
+  meas_report_file = extend_output_file_name(meas_run_name, meas_report_file);
+  am.cfg.ackPg = ack_high_prio ? 0 : 3;
+  am.topo = &meas_topology;
+
+  if (am.cfg.type == MeasType::OPP) {
+    std::vector<Ptr<Node>> bfs;
+    for (uint32_t i = 0; i < n.GetN(); i++)
+      if (n.Get(i)->GetNodeType() == 0)
+        bfs.push_back(n.Get(i));
+    std::map<Ptr<Node>, uint32_t> dist;
+    for (auto& h : bfs)
+      dist[h] = 0;
+    for (size_t k = 0; k < bfs.size(); k++) {
+      Ptr<Node> cur = bfs[k];
+      for (auto& e : nbr2if[cur]) {
+        Ptr<Node> nx = e.first;
+        if (nx->GetNodeType() != 1 || dist.count(nx))
+          continue;
+        dist[nx] = dist[cur] + 1;
+        bfs.push_back(nx);
+      }
+    }
+    uint32_t maxTier = 0;
+    for (auto& d : dist)
+      if (d.first->GetNodeType() == 1)
+        maxTier = std::max(maxTier, d.second);
+    uint32_t stateless = 0, stateful = 0;
+    for (auto& d : dist) {
+      if (d.first->GetNodeType() != 1)
+        continue;
+      bool top = maxTier >= 2 && d.second == maxTier;
+      DynamicCast<SwitchNode>(d.first)->SetAttribute("OppStateful", BooleanValue(!top));
+      (top ? stateless : stateful)++;
+    }
+    std::cout << "active measurement: OP cache on " << stateful << " switches, " << stateless
+              << " stateless top-tier switches" << std::endl;
+  }
+  am.Setup(meas_output_file, meas_report_file);
 }
 
 inline void SetupNetwork(
@@ -1867,6 +2033,8 @@ inline void SetupNetwork(
   if (enable_monitor) {
     schedule_monitor();
   }
+
+  SetupActiveMeasurement();
 
   if (link_down_time > 0) {
     Simulator::Schedule(Seconds(2) + MicroSeconds(link_down_time),
