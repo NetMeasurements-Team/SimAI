@@ -20,7 +20,7 @@ python3 tests/ns3/active-measurement/run.py \
 | :--- | :--- | :--- |
 | `--binary` | `bin/SimAI_simulator` | Path to the compiled SimAI ns-3 executable |
 | `--output` | `active-measurement-results` | Output directory (created per run) |
-| `--case` | `all` | Case name, topology/feature group (`leaf-spine`, `fattree`, `torus2d`, `torus3d`, `features`), comma-separated list, or `all` |
+| `--case` | `all` | Case name, topology/feature group (`leaf-spine`, `fattree`, `torus2d`, `torus3d`, `features`, `spraysense`), comma-separated list, or `all` |
 | `--timeout` | `900` | Per-case timeout in seconds |
 
 Examples:
@@ -29,18 +29,21 @@ Examples:
 # Run only the 3-tier Fat-Tree cases
 python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-ft --case fattree
 
+# Run only SpraySense across RANDOM, JSQ2, and EQUAL_SPLIT
+python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/ss --case spraysense
+
 # Run specific cases
-python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub --case ls-congestion,torus2d-loss
+python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub --case ls-congestion,ss-loss-equal-split
 ```
 
-### Test cases (17 total)
+### Test cases (23 total)
 
 | Group | Case | Topology & Scenario | Expected Outcome |
 | :--- | :--- | :--- | :--- |
 | `leaf-spine` | `clean-opp`, `clean-opp-sr` | 4 leaves, 4 spines, 4 hosts (1/leaf), clean (GBN / SR) | 4 stateful / 4 stateless; 0 false positives |
 | `leaf-spine` | `loss-opp`, `loss-opp-sr` | 4 leaves, 4 spines, 4 hosts, 5% loss on `(5,9)` (GBN / SR) | `PACKET_LOSS_LOGICAL_LINK` containing `(5,9)`/`(9,5)` |
 | `leaf-spine` | `ls-loss-access` | 4 leaves, 4 spines, 8 hosts (2/leaf), 5% loss on host `0` <-> leaf `8` | Exact physical `PACKET_LOSS` on `(0,8)`/`(8,0)` |
-| `features` | `ls-congestion` | 8-host Leaf-Spine, 25 Gbps uplinks `(8,12..15)`, `OPP_T_QDELAY 1` | `CONGESTION` on congested uplinks (stateless spine preserves uplink qdelay) |
+| `features` | `ls-congestion` | 8-host Leaf-Spine (2 spines), 25 Gbps uplinks `(8,12..13)`, `OPP_T_QDELAY 1` | `CONGESTION` on congested uplinks (stateless spine preserves uplink qdelay) |
 | `features` | `ls-opp-pairs` | 8-host Leaf-Spine, `OPP_PAIRS [(0,1),(0,2)]` | Probes only `(0,1)` (1 intra-rack path) and `(0,2)` (4 inter-rack paths) |
 | `features` | `ls-opp-pairs-no-qp` | 8-host Leaf-Spine, `OPP_PAIRS [(0,1),(0,7)]` | Aborts at `Finish()` (`OPP_PAIRS (0, 7) has no matching QP`) |
 | `features` | `ls-opp-pairs-bad-host` | 8-host Leaf-Spine, `OPP_PAIRS [(0,8)]` | Aborts at `Setup()` (`is not a valid host`) |
@@ -52,29 +55,32 @@ python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub
 | `torus2d` | `torus2d-loss` | 2D Torus `4x4`, 5% loss on switch `16` <-> `17` | Exact physical `PACKET_LOSS` on `(16,17)`/`(17,16)` |
 | `torus3d` | `torus3d-clean` | 3D Torus `2x2x2` (8 hosts, 8 switches), clean | 8 stateful / 0 stateless; 0 false positives |
 | `torus3d` | `torus3d-loss` | 3D Torus `2x2x2`, 5% loss on switch `8` <-> `9` | Exact physical `PACKET_LOSS` on `(8,9)`/`(9,8)` |
+| `spraysense` | `ss-clean-random`, `ss-loss-random` | 4-leaf/4-spine, `SR_SPRAY_MODE RANDOM`, clean / 5% loss on `(5,9)` | 0 false positives; no wrong links localized |
+| `spraysense` | `ss-clean-jsq2`, `ss-loss-jsq2` | 4-leaf/4-spine, `SR_SPRAY_MODE JSQ2`, clean / 5% loss on `(5,9)` | 0 false positives; exact localization under `JSQ2` |
+| `spraysense` | `ss-clean-equal-split`, `ss-loss-equal-split` | 4-leaf/4-spine, `SR_SPRAY_MODE EQUAL_SPLIT` (4 MiB), clean / 5% loss on `(5,9)` | Zero variance (`\|cnt-exp\| <= 2`); fast localization of `(5,9)` and `(9,5)` |
 
-## Enabling OPP in your own simulation
+## Enabling OPP or SpraySense in your own simulation
 
 Add the following to your `network.conf` (SRv6 source routing is required):
 
 ```text
 ENABLE_SOURCE_ROUTING 1
-ACTIVE_MEASUREMENT OPP
+SR_SPRAY_MODE EQUAL_SPLIT    # RANDOM (default) | JSQ2 | EQUAL_SPLIT
+ACTIVE_MEASUREMENT SPRAYSENSE # OPP | SPRAYSENSE | NONE
 MEAS_START 0
-MEAS_PERIOD 500
-OPP_T_EXPIRE 1000
-OPP_T_QDELAY 100
+MEAS_PERIOD 0
 ```
 
 ### Configuration keys
 
 | Key | Default | Units / Format | Description |
 | :--- | :--- | :--- | :--- |
-| `ACTIVE_MEASUREMENT` | `NONE` | `NONE` \| `OPP` (`OMNIPATH_PING`) | Enable or disable OPP |
-| `MEAS_START` | `0` | us | Simulation time to start the first probing round |
-| `MEAS_END` | `2100000000` | us | Simulation time after which no new rounds are scheduled |
-| `MEAS_PERIOD` | `10000` | us | Stop period between `ROUND_END` and the next `ROUND_START` |
-| `MEAS_OUTPUT_FILE` | `meas.csv` | filename | Per-task measurement log (prefixed by `-r <run_name>`) |
+| `SR_SPRAY_MODE` | `RANDOM` | `RANDOM` \| `JSQ2` \| `EQUAL_SPLIT` | SRv6 per-packet spraying policy (uniform random, power-of-2-choices shortest queue, or per-flow round-robin) |
+| `ACTIVE_MEASUREMENT` | `NONE` | `NONE` \| `OPP` \| `SPRAYSENSE` | Enable OPP or SpraySense |
+| `MEAS_START` | `0` | us | Simulation time to start measurement |
+| `MEAS_END` | `2100000000` | us | Simulation time after which no new rounds/flows are measured |
+| `MEAS_PERIOD` | `10000` | us | Stop period between rounds (OPP) or measured flows (SpraySense) |
+| `MEAS_OUTPUT_FILE` | `meas.csv` | filename | Per-task / per-test measurement log (prefixed by `-r <run_name>`) |
 | `MEAS_REPORT_FILE` | `meas_report.csv` | filename | Anomaly & round event report (prefixed by `-r <run_name>`) |
 | `OPP_PROBE_SIZE` | `100` | bytes | Wire size of OPP probe/ACK packets (excluding SRv6 header) |
 | `OPP_M_INTRA` | `10` | count | Concurrent tokens per intra-rack `(srcTor, dstTor)` group |
@@ -82,26 +88,50 @@ OPP_T_QDELAY 100
 | `OPP_T_EXPIRE` | `10000` | us | Per-hop OP cache expiration base (`remHop * OPP_T_EXPIRE`) |
 | `OPP_T_QDELAY` | `100` | us | Queueing delay threshold for reporting `CONGESTION` |
 | `OPP_HOST_PROC_DELAY` | `0` | ns | Destination host processing delay before replying with OPP ACK |
-| `OPP_IDLE_STOP` | `1000000` | us | Pause probing if no data packets are sent for this duration (`0` disables) |
-| `OPP_PAIRS` | *(empty = all QPs)* | `[(src,dst),...]` | Restrict probing to specific host pairs (e.g. `OPP_PAIRS [(0,1),(0,2)]`). Aborts if a node is not a valid host or never has a matching QP. |
+| `OPP_IDLE_STOP` | `1000000` | us | Pause OPP probing if no data packets are sent for this duration (`0` disables) |
+| `OPP_PAIRS` | *(empty = all QPs)* | `[(src,dst),...]` | Restrict OPP probing to specific host pairs (e.g. `OPP_PAIRS [(0,1),(0,2)]`). Aborts if invalid or unmatched. |
+| `SS_PRIORITIZE` | `1` | `0` \| `1` | Isolate the measured flow in a strict-priority queue at the source leaf (Paper §3.2) |
+| `SS_PRIORITY_QUEUE` | `1` | `1..7` (`!= 3`) | Switch egress queue reserved for SpraySense prioritized flows |
+| `SS_SENSITIVITY` | `4.0` | float | Z-test sensitivity `s` (for `RANDOM`/`JSQ2`), or reordering margin in packets (for `EQUAL_SPLIT`) |
+| `SS_MIN_PKTS_PER_PATH` | `10000` (`200` for `EQUAL_SPLIT`) | packets | Minimum expected packets per path before running a statistical test |
+| `SS_ANNOUNCE_SIZE` | `17` | bytes | Size of in-band flow announcement packet (Paper §3.3) |
+| `SS_RESET_INTERVAL` | `60000000` | us | Periodic reset interval for source-leaf destination bitmaps (Paper §3.4/§4.1) |
+| `SS_LOCALIZE_MIN_REPORTS` | `2` | count | Minimum distinct leaf-pair failure reports required for intersection localization (Paper §3.6) |
 
 ### Topology behavior
 
-`SetupActiveMeasurement()` automatically classifies switches by BFS distance from hosts:
-- **Multi-tier Clos (Leaf-Spine, 3-tier Fat-Tree)**: top-tier switches (Spine / Core) are configured as **stateless** (`OppStateful=false`); lower tiers (ToR / Agg) maintain an OP cache (`OppStateful=true`). Losses on links adjacent to a stateless switch are reported as 2-hop logical links (`PACKET_LOSS_LOGICAL_LINK`).
-- **Torus (2D / 3D)**: every switch is directly attached to hosts (`maxTier = 1`), so all switches are stateful and losses are localized to exact physical links (`PACKET_LOSS`).
+- **OPP**: `SetupActiveMeasurement()` classifies switches by BFS distance from hosts — top-tier switches (Spine / Core) are **stateless**, lower tiers (ToR / Agg) and all Torus switches are **stateful**.
+- **SpraySense**: Designed for 2-tier Leaf-Spine topologies (Paper §2); source leaves select 1 cross-leaf flow at a time in coordination-free round-robin, prioritize it in `SS_PRIORITY_QUEUE` at the source leaf only, discard measurements if PFC pauses occur (Paper §4.2), and destination leaves test per-upstream counts against the expected SRv6 distribution (`X_i < lambda - s*sqrt(lambda)` for `RANDOM`/`JSQ2`; zero-variance `X_i < lambda - flows - s` for `EQUAL_SPLIT`).
 
 ## Output files
 
 When invoked with `-r <run>`, the simulator writes `<run>.<MEAS_OUTPUT_FILE>` and `<run>.<MEAS_REPORT_FILE>` in the working directory:
 
-- **`<run>.meas.csv`**: one row per completed probing task (`OPP_TASK`, or `OPP_TASK_P2` for loop localization Phase 2) with `round, src, dst, sport, dport, token, seq, paths, acked_paths, rtt_ns, max_qdelay_ns, cong_from, cong_to, faulty_from, faulty_to, faulty_next, loop, status`.
-  - Possible `status` values: `OK`, `CONGESTION`, `LOSS`, `TIMEOUT`, `INCOMPLETE`, `LOOP`, `LOOP_P2_LOCALIZED`, `LOOP_P2_UNRESOLVED`.
+- **`<run>.meas.csv`**:
+  - **OPP**: `OPP_TASK` / `OPP_TASK_P2` rows with status `OK`, `CONGESTION`, `LOSS`, `TIMEOUT`, `INCOMPLETE`, `LOOP`, `LOOP_P2_LOCALIZED`, `LOOP_P2_UNRESOLVED`.
+  - **SpraySense**: `SS_FLOW` (`MEASURED` / `DISCARDED`) and `SS_TEST` (`PASS` / `FAIL`) rows with per-path `packets`, `expected`, `threshold`, and `z`.
 - **`<run>.meas_report.csv`**: structured event log (`time_ns,detector,event,a,b,detail`):
-  - `ROUND_START` / `ROUND_END`: per-ToR round lifecycle and summary counters.
-  - `PACKET_LOSS`: exact physical link `(a, b)` where loss occurred.
-  - `PACKET_LOSS_LOGICAL_LINK`: 2-hop logical link `(a, b)` with `next=<c>` across a stateless top-tier switch `b`.
-  - `CONGESTION`: link `(a, b)` whose queueing delay exceeded `OPP_T_QDELAY` (`qdelay_ns=...`).
-  - `FORWARDING_LOOP`: Phase 1 loop detection (`remHop` mismatch at a stateful switch).
-  - `MISCONFIGURED_SWITCH`: Phase 2 loop localization result (`phase=2_direct` or `phase=2` after per-switch ACL re-injection; `ROUND_END` and `MEAS_PERIOD` wait until Phase 2 completes).
-  - `SUMMARY`: aggregate run statistics (rounds, tasks, probes/ACKs, switch hops, OP cache peak/average entries).
+  - **OPP**: `ROUND_START`, `ROUND_END`, `PACKET_LOSS`, `PACKET_LOSS_LOGICAL_LINK`, `CONGESTION`, `FORWARDING_LOOP`, `MISCONFIGURED_SWITCH`, `SUMMARY`.
+  - **SpraySense**: `SELECT`, `INSTANCE_END`, `PATH_FAILURE`, `LINK_LOCALIZED`, `SUMMARY`.
+
+## Calibrating SpraySense for `JSQ2`
+
+By default, SpraySense uses the conservative Binomial bound (`SS_SENSITIVITY 4.0`), which guarantees ~0% false positives on any topology and prints a warning when `SR_SPRAY_MODE JSQ2` is active without an explicit `SS_SENSITIVITY`. To compute a tighter topology-specific `(SS_SENSITIVITY, SS_MIN_PKTS_PER_PATH)` bound (Paper §5.3), run [calibrate_jsq2.py](calibrate_jsq2.py):
+
+```bash
+# Auto-calibrate on a custom topology file and verify against 5% link loss
+python3 tests/ns3/active-measurement/calibrate_jsq2.py \
+  --binary ns-3-alibabacloud/simulation/build/scratch/ns3.36.1-AstraSimNetwork \
+  --topo path/to/topo.txt \
+  --verify-loss 0.05
+
+# Or generate a 2-tier Leaf-Spine or 3-tier Fat-Tree topology directly
+python3 tests/ns3/active-measurement/calibrate_jsq2.py \
+  --binary ns-3-alibabacloud/simulation/build/scratch/ns3.36.1-AstraSimNetwork \
+  --leaves 4 --spines 4 --hosts-per-leaf 1 \
+  --verify-loss 0.05
+
+python3 tests/ns3/active-measurement/calibrate_jsq2.py \
+  --binary ns-3-alibabacloud/simulation/build/scratch/ns3.36.1-AstraSimNetwork \
+  --fattree-k 4 --msg-mb 16
+```

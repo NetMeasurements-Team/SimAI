@@ -41,6 +41,11 @@ public:
       AstraSim::sim_request* request,
       void (*msg_handler)(void* fun_arg),
       void* fun_arg) override;
+  void sim_flow_announce(
+      int dst,
+      int channel_id,
+      int collective_id,
+      const std::vector<uint64_t>& message_sizes) override;
   int sim_recv(
       void* buffer,
       uint64_t message_size,

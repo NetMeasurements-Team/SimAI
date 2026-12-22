@@ -269,6 +269,17 @@ void NcclFlowModel::run(EventType event, CallData* data) {
     start_time = std::chrono::high_resolution_clock::now();
 #endif
 
+    {
+      std::map<std::pair<int, int>, std::vector<uint64_t>> per_conn;
+      for (const auto& f : _flow_models) {
+        if (f.second.src == id && f.second.dest != id) {
+          per_conn[std::make_pair(f.second.dest, f.second.channel_id)].push_back(f.second.flow_size);
+        }
+      }
+      for (const auto& c : per_conn) {
+        stream->owner->NI->sim_flow_announce(c.first.first, c.first.second, stream->stream_num, c.second);
+      }
+    }
     for (int i = 0; i < parallel_reduce; i++) {
 #ifndef PHY_MTP
       init_recv_ready();

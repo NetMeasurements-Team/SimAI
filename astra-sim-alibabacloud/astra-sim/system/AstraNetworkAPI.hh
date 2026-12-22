@@ -5,6 +5,7 @@ LICENSE file in the root directory of this source tree.
 
 #ifndef __ASTRANETWORKAPI_HH__
 #define __ASTRANETWORKAPI_HH__
+#include <vector>
 #include <cassert>
 #include <fstream>
 #include <iostream>
@@ -94,6 +95,11 @@ class AstraNetworkAPI {
     this->rank = rank;
     enabled = true;
   };
+  virtual void sim_flow_announce(
+      int dst,
+      int channel_id,
+      int collective_id,
+      const std::vector<uint64_t>& message_sizes) {}
   virtual ~AstraNetworkAPI(){}; 
 
   protected:

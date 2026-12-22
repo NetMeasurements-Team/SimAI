@@ -254,17 +254,40 @@ inline std::vector<Ptr<RdmaClient>> get_clients(
   return clients;
 }
 
+// SpraySense flow: the messages of one collective on one QP.
+struct MeasCollFlow {
+  std::vector<uint64_t> qp_pkts;
+  std::vector<uint64_t> qp_flow;
+  uint32_t messages = 0;
+  uint32_t pushed = 0;
+};
+inline std::map<std::tuple<int, int, int, int>, MeasCollFlow> meas_coll_flows;
+inline uint64_t meas_next_flow_id = 1;
+
+inline uint16_t qps_for_flow(const int src, const int dst) {
+  if (flow_stripping && src / gpus_per_server != dst / gpus_per_server) {
+    return nextHop[n.Get(src)][n.Get(dst)].size() * 4;
+  }
+  return 1;
+}
+
+struct MeasMsgInfo {
+  uint64_t flow = 0, flow_pkts = 0;
+  bool first = false, last = false;
+};
+
 inline void push_msg_to_client(
     Ptr<RdmaClient> client,
     const uint64_t size,
     const uint64_t flow_id,
-    const uint64_t tag) {
+    const uint64_t tag,
+    const MeasMsgInfo meas) {
   MockNcclLog* NcclLog = MockNcclLog::getInstance();
   NcclLog->writeLog(
       NcclLogLevel::INFO,
       "push_msg_to_client, %u -> %u, flow_id %u, tag %u, port %u, at the tick %u",
       client->m_qp->m_src, client->m_qp->m_dest, flow_id, tag, client->m_qp->sport, frontend_tick());
-  client->PushMessageToQp(size, flow_id, tag);
+  client->PushMessageToQp(size, flow_id, tag, meas.flow, meas.flow_pkts, meas.first, meas.last);
 }
 
 /**

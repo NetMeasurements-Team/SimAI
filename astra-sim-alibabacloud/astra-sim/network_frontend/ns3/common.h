@@ -429,8 +429,7 @@ inline uint32_t SrPortQueueBytes(Ptr<Node> node, Ptr<Node> next) {
 // CalculateRoute built (nextHop/nbr2if) according to SR_SPRAY_MODE:
 //   - RANDOM: independent uniform random choice at each equal-cost branch.
 //   - JSQ2: power-of-2-choices comparing egress queue + in-flight occupancy of
-//     2 random
-//     equal-cost next hops (random tie-breaking).
+//     2 random equal-cost next hops (random tie-breaking).
 //   - EQUAL_SPLIT: deterministic per-flow round-robin over all equal-cost
 //     shortest paths (zero spraying variance, no DATA/ACK phase-locking).
 // Returns the ordered list of switch/host node ids starting with the first
@@ -1186,6 +1185,57 @@ class FrontendMeasTopology : public MeasTopology {
     path_cache[key] = out;
     return out;
   }
+
+  std::map<std::pair<uint32_t, uint32_t>, double> SprayDistribution(uint32_t firstHop,
+                                                                    uint32_t dstId) override {
+    std::map<std::pair<uint32_t, uint32_t>, double> out;
+    if (sr_spray_mode == SrSprayMode::EQUAL_SPLIT) {
+      auto paths = Paths(firstHop, dstId);
+      if (paths.empty())
+        return out;
+      const double w = 1.0 / double(paths.size());
+      for (const auto& p : paths) {
+        if (p.size() >= 3)
+          out[{p[p.size() - 3], p[p.size() - 2]}] += w;
+      }
+      return out;
+    }
+    Ptr<Node> dst = NodeList::GetNode(dstId);
+    auto isLast = [&](Ptr<Node> nd) {
+      auto a = nextHop.find(nd);
+      if (a == nextHop.end())
+        return false;
+      auto b = a->second.find(dst);
+      return b != a->second.end() && b->second.size() == 1 && b->second[0] == dst;
+    };
+    Ptr<Node> first = NodeList::GetNode(firstHop);
+    if (isLast(first))
+      return out;
+    std::map<uint32_t, double> frontier{{firstHop, 1.0}};
+    for (int depth = 0; depth < 16 && !frontier.empty(); depth++) {
+      std::map<uint32_t, double> next;
+      for (auto& st : frontier) {
+        const uint32_t id = st.first;
+        Ptr<Node> nd = NodeList::GetNode(id);
+        if (nd == dst || isLast(nd))
+          continue;
+        auto a = nextHop.find(nd);
+        if (a == nextHop.end())
+          continue;
+        auto b = a->second.find(dst);
+        if (b == a->second.end() || b->second.empty())
+          continue;
+        const double p = st.second / double(b->second.size());
+        for (Ptr<Node> m : b->second) {
+          if (isLast(m))
+            out[{id, m->GetId()}] += p;
+          next[m->GetId()] += p;
+        }
+      }
+      frontier.swap(next);
+    }
+    return out;
+  }
 };
 
 inline FrontendMeasTopology meas_topology;
@@ -1531,11 +1581,13 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
       auto& c = ActiveMeasurement::Get().cfg;
       if (v == "OPP" || v == "OMNIPATH_PING")
         c.type = MeasType::OPP;
+      else if (v == "SPRAYSENSE" || v == "SPRAY_SENSE")
+        c.type = MeasType::SPRAYSENSE;
       else if (v == "NONE" || v == "0")
         c.type = MeasType::NONE;
       else {
-        std::cout << "ERROR: ACTIVE_MEASUREMENT must be NONE or OPP, got '" << v << "'"
-                  << std::endl;
+        std::cout << "ERROR: ACTIVE_MEASUREMENT must be NONE, OPP, or SPRAYSENSE, got '" << v
+                  << "'" << std::endl;
         exit(1);
       }
     } else if (key.compare("MEAS_START") == 0) {
@@ -1582,6 +1634,24 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
         }
         ActiveMeasurement::Get().cfg.oppPairs.insert({s, d});
       }
+    } else if (key.compare("SS_PRIORITIZE") == 0) {
+      uint32_t v;
+      conf >> v;
+      ActiveMeasurement::Get().cfg.ssPrioritize = v;
+    } else if (key.compare("SS_PRIORITY_QUEUE") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.ssPrioQueue;
+    } else if (key.compare("SS_SENSITIVITY") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.ssSensitivity;
+      ActiveMeasurement::Get().cfg.ssSensitivityExplicit = true;
+    } else if (key.compare("SS_MIN_PKTS_PER_PATH") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.ssMinPkts;
+      ActiveMeasurement::Get().cfg.ssMinPktsExplicit = true;
+    } else if (key.compare("SS_ANNOUNCE_SIZE") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.ssAnnounceSize;
+    } else if (key.compare("SS_RESET_INTERVAL") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.ssResetUs;
+    } else if (key.compare("SS_LOCALIZE_MIN_REPORTS") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.ssMinReports;
     } else if (key.compare("MULTI_RATE") == 0) {
       int v;
       conf >> v;
@@ -1637,7 +1707,14 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
     auto& c = ActiveMeasurement::Get().cfg;
     if (c.type != MeasType::NONE && !source_routing) {
       std::cout << "ERROR: ACTIVE_MEASUREMENT needs SRv6 spraying (ENABLE_SOURCE_ROUTING 1): "
-                   "OPP probes every path with an explicit segment list." << std::endl;
+                   "OPP probes every path with an explicit segment list and SpraySense "
+                   "predicts the hosts' SRv6 path choice." << std::endl;
+      exit(1);
+    }
+    if (c.type == MeasType::SPRAYSENSE && c.ssPrioritize &&
+        (c.ssPrioQueue == 0 || c.ssPrioQueue == 3 || c.ssPrioQueue >= 8)) {
+      std::cout << "ERROR: SS_PRIORITY_QUEUE must be a free switch queue in 1..7 other than 3."
+                << std::endl;
       exit(1);
     }
   }
@@ -1718,6 +1795,19 @@ inline void SetupActiveMeasurement() {
     }
     std::cout << "active measurement: OP cache on " << stateful << " switches, " << stateless
               << " stateless top-tier switches" << std::endl;
+  } else if (am.cfg.type == MeasType::SPRAYSENSE) {
+    am.cfg.ssEqualSplit = (sr_spray_mode == SrSprayMode::EQUAL_SPLIT);
+    if (am.cfg.ssEqualSplit && !am.cfg.ssMinPktsExplicit)
+      am.cfg.ssMinPkts = 200;
+    if (sr_spray_mode == SrSprayMode::JSQ2 && !am.cfg.ssSensitivityExplicit) {
+      std::cout << "WARNING: SpraySense with SR_SPRAY_MODE JSQ2 is currently using the safe "
+                   "Binomial bound (SS_SENSITIVITY=" << am.cfg.ssSensitivity
+                << ", SS_MIN_PKTS_PER_PATH=" << am.cfg.ssMinPkts
+                << "). A tighter topology-specific bound can be found by running "
+                   "tests/ns3/active-measurement/calibrate_jsq2.py." << std::endl;
+    }
+    BEgressQueue::s_strictQueue = am.cfg.ssPrioritize ? am.cfg.ssPrioQueue : 0;
+    BEgressQueue::s_strictPfcClass = 3;
   }
   am.Setup(meas_output_file, meas_report_file);
 }

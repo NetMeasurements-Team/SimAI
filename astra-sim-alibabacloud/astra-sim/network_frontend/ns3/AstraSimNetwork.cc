@@ -182,20 +182,37 @@ int ASTRASimNetwork::sim_send(
   }
 
   // Create (or reuse) one or more QPs for this flow
-  uint16_t qps_per_flow = 1;
-  if (flow_stripping && send_event.src/gpus_per_server != dst/gpus_per_server) {
-    const size_t next_hops = nextHop[n.Get(send_event.src)][n.Get(send_event.dst)].size();
-    // use four qps per each next hop to increase the chances of distributing them across all the interfaces
-    qps_per_flow = next_hops*4;
-  }
+  const uint16_t qps_per_flow = qps_for_flow(send_event.src, dst);
   std::vector<Ptr<RdmaClient>> clients =
       get_clients(rank, dst, pg, dport, ehd->channel_id, send_lat, ehd->nvls_on, qps_per_flow);
 
   // Schedule the flow within the ns3 simulator
   const uint64_t base_size = message_size / qps_per_flow;
   const uint64_t last_size = base_size + message_size % qps_per_flow;
+  MeasCollFlow* meas = nullptr;
+  std::tuple<int, int, int, int> meas_key;
+  if (ehd->owner != nullptr && !meas_coll_flows.empty()) {
+    #ifdef NS3_MTP
+    MtpInterface::CriticalSection cs;
+    #endif
+    meas_key = std::make_tuple(rank, dst, ehd->channel_id, ehd->owner->stream_num);
+    auto it = meas_coll_flows.find(meas_key);
+    if (it != meas_coll_flows.end() && it->second.qp_pkts.size() == qps_per_flow) {
+      meas = &it->second;
+    }
+  }
   for (int qp_index = 0; qp_index < qps_per_flow; qp_index++) {
     uint64_t size = qp_index == qps_per_flow - 1 ? last_size : base_size;
+    MeasMsgInfo mi;
+    if (meas != nullptr) {
+      if (meas->pushed == 0) {
+        meas->qp_flow[qp_index] = meas_next_flow_id++;
+      }
+      mi.flow = meas->qp_flow[qp_index];
+      mi.flow_pkts = meas->qp_pkts[qp_index];
+      mi.first = meas->pushed == 0;
+      mi.last = meas->pushed + 1 == meas->messages;
+    }
     uint32_t port = clients[qp_index]->GetSourcePort();
 
     NcclLog->writeLog(
@@ -213,11 +230,53 @@ int ASTRASimNetwork::sim_send(
     }
 
     Simulator::ScheduleWithContext(
-        n.Get(rank)->GetId(), Time(send_lat + 1), push_msg_to_client, clients[qp_index], size, ehd->flow_id, tag);
+        n.Get(rank)->GetId(), Time(send_lat + 1), push_msg_to_client, clients[qp_index], size, ehd->flow_id, tag,
+        mi);
+  }
+  if (meas != nullptr) {
+    #ifdef NS3_MTP
+    MtpInterface::CriticalSection cs;
+    #endif
+    if (++meas->pushed == meas->messages) {
+      meas_coll_flows.erase(meas_key);
+    }
   }
   flow_input.idx++;
 
   return 0;
+}
+
+void ASTRASimNetwork::sim_flow_announce(
+    int dst,
+    int channel_id,
+    int collective_id,
+    const std::vector<uint64_t>& message_sizes) {
+  if (!ActiveMeasurement::Get().IsSs() || message_sizes.empty()) {
+    return;
+  }
+  dst += npu_offset;
+  if (rank / gpus_per_server == dst / gpus_per_server) {
+    return;
+  }
+  const uint16_t qps = qps_for_flow(rank, dst);
+  MeasCollFlow f;
+  f.qp_pkts.assign(qps, 0);
+  f.qp_flow.assign(qps, 0);
+  f.messages = message_sizes.size();
+  for (uint64_t m : message_sizes) {
+    if (m == 0) {
+      m = 1;
+    }
+    const uint64_t base = m / qps, last = base + m % qps;
+    for (uint16_t q = 0; q < qps; q++) {
+      const uint64_t sz = q == qps - 1 ? last : base;
+      f.qp_pkts[q] += sz == 0 ? 0 : (sz + packet_payload_size - 1) / packet_payload_size;
+    }
+  }
+  #ifdef NS3_MTP
+  MtpInterface::CriticalSection cs;
+  #endif
+  meas_coll_flows[std::make_tuple(int(rank), dst, channel_id, collective_id)] = f;
 }
 
 int ASTRASimNetwork::sim_recv(

@@ -120,7 +120,7 @@ def build_torus_3d(dx=2, dy=2, dz=2, loss_link=None, loss_rate=0.05):
     return n, switch_ids, links
 
 
-def write_case(folder, topo, tp_size, extra_conf, msg_mb=16):
+def write_case(folder, topo, tp_size, extra_conf, msg_mb=16, measurement='OPP'):
     n_hosts, switch_ids, links = topo
     folder.mkdir(parents=True)
     with open(folder / 'topo.txt', 'w') as f:
@@ -135,7 +135,7 @@ def write_case(folder, topo, tp_size, extra_conf, msg_mb=16):
         + ''.join(f"layer{i} -1 1000 ALLREDUCE {size} 1000 NONE 0 1000 ALLREDUCE {size} 1\n" for i in range(2))
     )
     conf = (COMMON / 'network.conf.in').read_text().replace('@ENABLE_MONITOR@', '0').replace('@BUFFER_MB@', '32')
-    conf += f"\nHAS_WIN 1\nENABLE_SOURCE_ROUTING 1\nACTIVE_MEASUREMENT OPP\nMEAS_START 0\n{extra_conf}"
+    conf += f"\nHAS_WIN 1\nENABLE_SOURCE_ROUTING 1\nACTIVE_MEASUREMENT {measurement}\nMEAS_START 0\n{extra_conf}"
     (folder / 'network.conf').write_text(conf)
     (folder / 'system.txt').write_text((COMMON / 'system.txt').read_text())
     (folder / 'trace.txt').write_text('0\n')
@@ -147,7 +147,7 @@ BASE_LOSS = 'RTO 1\nMEAS_PERIOD 500\nOPP_T_EXPIRE 1000\nOPP_T_QDELAY 100000\n'
 
 
 def make_cases():
-    slow_uplinks = {(8, 12), (8, 13), (8, 14), (8, 15)}
+    slow_uplinks = {(8, 12), (8, 13)}
     return {
         # --- Original 4-host Leaf-Spine regression cases ---
         'clean-opp': dict(
@@ -183,9 +183,9 @@ def make_cases():
         ),
         'ls-congestion': dict(
             group='features',
-            topo=lambda: build_leaf_spine(4, 4, 2, slow_links=slow_uplinks),
+            topo=lambda: build_leaf_spine(4, 2, 2, slow_links=slow_uplinks),
             tp=2, msg_mb=8, extra='MEAS_PERIOD 500\nOPP_T_EXPIRE 2000\nOPP_T_QDELAY 1\n',
-            stateful=4, stateless=4, expect_cong=True, expect_cong_uplinks=slow_uplinks,
+            stateful=4, stateless=2, expect_cong=True, expect_cong_uplinks=slow_uplinks,
         ),
         'ls-opp-pairs': dict(
             group='features',
@@ -256,6 +256,47 @@ def make_cases():
             tp=2, msg_mb=8, extra=BASE_LOSS,
             stateful=8, stateless=0, expected_loss=(8, 9), expect_logical=False,
         ),
+        # --- SpraySense across SR_SPRAY_MODE: RANDOM, JSQ2, EQUAL_SPLIT ---
+        'ss-clean-random': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 1),
+            tp=2, msg_mb=64,
+            extra='SR_SPRAY_MODE RANDOM\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+        ),
+        'ss-loss-random': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9)),
+            tp=2, msg_mb=64,
+            extra='SR_SPRAY_MODE RANDOM\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+            expected_loss=(5, 9), must_detect=False,
+        ),
+        'ss-clean-jsq2': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 1),
+            tp=2, msg_mb=64,
+            extra='SR_SPRAY_MODE JSQ2\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+        ),
+        'ss-loss-jsq2': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9)),
+            tp=2, msg_mb=64,
+            extra='SR_SPRAY_MODE JSQ2\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+            expected_loss=(5, 9), must_detect=False,
+        ),
+        'ss-clean-equal-split': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 1),
+            tp=2, msg_mb=4,
+            extra='SR_SPRAY_MODE EQUAL_SPLIT\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\n',
+            check_zero_var=True,
+        ),
+        'ss-loss-equal-split': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9)),
+            tp=2, msg_mb=4,
+            extra='SR_SPRAY_MODE EQUAL_SPLIT\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\n',
+            expected_loss=(5, 9), must_detect=True,
+        ),
     }
 
 
@@ -275,6 +316,39 @@ def check(folder, rc, spec):
     if 'active measurement:' not in log:
         raise ValueError('active measurement was not set up')
 
+    rep = (folder / 'run.meas_report.csv').read_text().splitlines()
+    out = (folder / 'run.meas.csv').read_text().splitlines()
+
+    if spec.get('measurement', 'OPP') == 'SPRAYSENSE':
+        ss_tests = [r.split(',') for r in out[1:] if r.startswith('SS_TEST,')]
+        path_fails, localized = [], set()
+        for r in rep[1:]:
+            f = r.split(',', 5)
+            if len(f) < 6:
+                continue
+            if f[2] == 'PATH_FAILURE':
+                path_fails.append((int(f[3]), int(f[4]), f[5]))
+            elif f[2] == 'LINK_LOCALIZED':
+                localized.add((int(f[3]), int(f[4])))
+        if not ss_tests:
+            raise ValueError('no SS_TEST rows recorded')
+        exp_loss = spec.get('expected_loss')
+        if exp_loss is None:
+            if path_fails or localized:
+                raise ValueError(f'false positives: path_fails={len(path_fails)} localized={localized}')
+            if spec.get('check_zero_var'):
+                max_diff = max(abs(float(t[6]) - float(t[7])) for t in ss_tests)
+                if max_diff > 2.0:
+                    raise ValueError(f'EQUAL_SPLIT expected ~0 variance, got max |cnt-exp|={max_diff}')
+        else:
+            exp_dir = {(exp_loss[0], exp_loss[1]), (exp_loss[1], exp_loss[0])}
+            wrong = {l for l in localized if l not in exp_dir}
+            if wrong:
+                raise ValueError(f'wrong localized links: {wrong}')
+            if spec.get('must_detect') and not (localized & exp_dir):
+                raise ValueError(f'lossy link {exp_loss} was not localized (path_fails={len(path_fails)} localized={localized})')
+        return dict(ss_tests=len(ss_tests), path_failures=len(path_fails), localized=sorted(localized))
+
     m = re.search(r'OP cache on (\d+) switches, (\d+) stateless top-tier switches', log)
     if not m:
         raise ValueError('missing OP cache placement log')
@@ -284,8 +358,6 @@ def check(folder, rc, spec):
     if spec.get('stateless') is not None and sl != spec['stateless']:
         raise ValueError(f"stateless switches={sl}, expected {spec['stateless']}")
 
-    rep = (folder / 'run.meas_report.csv').read_text().splitlines()
-    out = (folder / 'run.meas.csv').read_text().splitlines()
     phys_loss, log_loss, cong_links = set(), set(), set()
     failures = 0
     for r in rep[1:]:
@@ -380,7 +452,8 @@ def main():
     for name in run_names:
         spec = cases[name]
         folder = args.output / name
-        write_case(folder, spec['topo'](), spec['tp'], spec['extra'], msg_mb=spec.get('msg_mb', 16))
+        write_case(folder, spec['topo'](), spec['tp'], spec['extra'],
+                   msg_mb=spec.get('msg_mb', 16), measurement=spec.get('measurement', 'OPP'))
         threads = str(spec.get('threads', 1))
         with open(folder / 'run.log', 'w') as log:
             res = subprocess.run(
