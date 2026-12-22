@@ -34,13 +34,13 @@ def build_leaf_spine(leaves=4, spines=4, hosts_per_leaf=1, loss_link=None, loss_
     for h in range(n_hosts):
         l = leaf0 + (h // hosts_per_leaf)
         err = loss_rate if loss_link and {h, l} == set(loss_link) else 0.0
-        bw = '10Gbps' if slow_links and ((h, l) in slow_links or (l, h) in slow_links) else '100Gbps'
+        bw = '25Gbps' if slow_links and ((h, l) in slow_links or (l, h) in slow_links) else '100Gbps'
         links.append((h, l, bw, '0.001ms', err))
     for l in range(leaves):
         for s in range(spines):
             a, b = leaf0 + l, spine0 + s
             err = loss_rate if loss_link and {a, b} == set(loss_link) else 0.0
-            bw = '10Gbps' if slow_links and ((a, b) in slow_links or (b, a) in slow_links) else '100Gbps'
+            bw = '25Gbps' if slow_links and ((a, b) in slow_links or (b, a) in slow_links) else '100Gbps'
             links.append((a, b, bw, '0.001ms', err))
     return n_hosts, switch_ids, links
 

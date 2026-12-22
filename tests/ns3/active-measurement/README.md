@@ -40,7 +40,7 @@ python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub
 | `leaf-spine` | `clean-opp`, `clean-opp-sr` | 4 leaves, 4 spines, 4 hosts (1/leaf), clean (GBN / SR) | 4 stateful / 4 stateless; 0 false positives |
 | `leaf-spine` | `loss-opp`, `loss-opp-sr` | 4 leaves, 4 spines, 4 hosts, 5% loss on `(5,9)` (GBN / SR) | `PACKET_LOSS_LOGICAL_LINK` containing `(5,9)`/`(9,5)` |
 | `leaf-spine` | `ls-loss-access` | 4 leaves, 4 spines, 8 hosts (2/leaf), 5% loss on host `0` <-> leaf `8` | Exact physical `PACKET_LOSS` on `(0,8)`/`(8,0)` |
-| `features` | `ls-congestion` | 8-host Leaf-Spine, 10 Gbps uplinks `(8,12..15)`, `OPP_T_QDELAY 1` | `CONGESTION` on congested uplinks (stateless spine preserves uplink qdelay) |
+| `features` | `ls-congestion` | 8-host Leaf-Spine, 25 Gbps uplinks `(8,12..15)`, `OPP_T_QDELAY 1` | `CONGESTION` on congested uplinks (stateless spine preserves uplink qdelay) |
 | `features` | `ls-opp-pairs` | 8-host Leaf-Spine, `OPP_PAIRS [(0,1),(0,2)]` | Probes only `(0,1)` (1 intra-rack path) and `(0,2)` (4 inter-rack paths) |
 | `features` | `ls-opp-pairs-no-qp` | 8-host Leaf-Spine, `OPP_PAIRS [(0,1),(0,7)]` | Aborts at `Finish()` (`OPP_PAIRS (0, 7) has no matching QP`) |
 | `features` | `ls-opp-pairs-bad-host` | 8-host Leaf-Spine, `OPP_PAIRS [(0,8)]` | Aborts at `Setup()` (`is not a valid host`) |
