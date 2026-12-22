@@ -34,6 +34,7 @@
 #include <ns3/ppp-header.h>
 #include <ns3/pause-header.h>
 #include <ns3/active-measurement.h>
+#include <ns3/broadcom-egress-queue.h>
 
 #include <algorithm>
 #include <cmath>
@@ -90,6 +91,12 @@ inline uint32_t mi_thresh = 5;
 inline bool flow_stripping = false;
 inline bool packet_spraying = false;
 inline bool source_routing = false;
+enum class SrSprayMode {
+  RANDOM = 0,
+  JSQ2 = 1,
+  EQUAL_SPLIT = 2
+};
+inline SrSprayMode sr_spray_mode = SrSprayMode::RANDOM;
 inline bool expected_flow_hit_tracking = false;
 inline std::string expected_flow_hit_output_file = "expected_flow_hits.txt";
 inline uint32_t expected_flow_hit_group_size = 1;
@@ -368,19 +375,66 @@ inline void CalculateRoutes(NodeContainer& n) {
 }
 
 inline Ptr<UniformRandomVariable> source_routing_rand;
+inline std::mutex source_routing_mutex;
+inline std::map<std::pair<uint32_t, uint32_t>, std::vector<std::vector<uint16_t>>>
+    sr_equal_split_paths;
+inline std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, uint64_t> sr_equal_split_rr;
 
-// Per-packet path sampler for SOURCE_ROUTING. Walks the same shortest-path
-// DAG CalculateRoute already built (nextHop/nbr2if -- the exact set today's
-// per-switch ECMP hashing draws from, see SRH_PLAN.md), drawing an
-// independent uniform choice at every equal-cost branch, and returns the
-// ordered list of switch/host *node ids* the packet will actually traverse,
-// starting with the first switch out of srcId's NIC and ending with dstId
-// itself (each switch resolves the *next* segment's node id to one of its
-// own local ports via its m_srNextHop table -- see SwitchNode::GetOutDev).
-// No table is cached: calling this fresh for every packet is what lets
-// packets of the same flow take different equal-cost paths, and it also
-// means a route recomputation (e.g. after a link goes down) is picked up by
-// the very next packet with no separate invalidation step.
+// JSQ2 load estimator: combines actual switch egress queue bytes (GetNBytesTotal)
+// with a transient per-link in-flight window (delay + serialization time).
+// Note on variance vs. the SpraySense paper (arXiv:2605.03702v2, App. D):
+//   This models physically faithful queue-based JSQ(2) that reacts to real
+//   congestion. On an uncongested fabric (e.g., 1 host/leaf at 100 Gbps fanning
+//   out across 8x100 Gbps spines), packets expire from the transient window
+//   after delay + tx_time (~1.3 us), so successive windows are independent and
+//   per-spine count variance is wider (std(z) ~ 0.69) than in the paper's
+//   Tofino-1 testbed (std(z) ~ 0.25-0.30, ~18k-20k pkts/spine at 1% loss).
+//   Tofino-1 cannot read egress queue depth in the ingress pipeline, so the
+//   paper approximates JSQ(2) using cumulative per-port packet counters that
+//   never reset between bursts (keeping all spines within O(log log k) packets
+//   over an entire flow, at the cost of ignoring real queue buildup).
+inline std::map<std::pair<uint32_t, uint32_t>, std::deque<uint64_t>> sr_jsq2_inflight;
+
+inline uint64_t SrPortInflightWindowNs(Ptr<Node> node, Ptr<Node> next) {
+  auto it = nbr2if.find(node);
+  if (it == nbr2if.end())
+    return 1000;
+  auto jt = it->second.find(next);
+  if (jt == it->second.end())
+    return 1000;
+  const uint64_t bw = std::max<uint64_t>(jt->second.bw, 1);
+  const uint64_t txNs = (uint64_t(packet_payload_size) * 8ull * 1000000000ull) / bw;
+  return jt->second.delay + txNs;
+}
+
+inline uint32_t SrPortQueueBytes(Ptr<Node> node, Ptr<Node> next) {
+  auto it = nbr2if.find(node);
+  if (it == nbr2if.end())
+    return 0;
+  auto jt = it->second.find(next);
+  if (jt == it->second.end())
+    return 0;
+  uint32_t qBytes = 0;
+  Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(node->GetDevice(jt->second.idx));
+  if (dev && dev->GetQueue())
+    qBytes = dev->GetQueue()->GetNBytesTotal();
+  const uint64_t nowNs = Simulator::Now().GetNanoSeconds();
+  auto& dq = sr_jsq2_inflight[{node->GetId(), next->GetId()}];
+  while (!dq.empty() && dq.front() <= nowNs)
+    dq.pop_front();
+  return qBytes + static_cast<uint32_t>(dq.size() * packet_payload_size);
+}
+
+// Per-packet path selector for SOURCE_ROUTING. Walks the shortest-path DAG
+// CalculateRoute built (nextHop/nbr2if) according to SR_SPRAY_MODE:
+//   - RANDOM: independent uniform random choice at each equal-cost branch.
+//   - JSQ2: power-of-2-choices comparing egress queue + in-flight occupancy of
+//     2 random
+//     equal-cost next hops (random tie-breaking).
+//   - EQUAL_SPLIT: deterministic per-flow round-robin over all equal-cost
+//     shortest paths (zero spraying variance, no DATA/ACK phase-locking).
+// Returns the ordered list of switch/host node ids starting with the first
+// switch out of srcId's NIC and ending with dstId itself.
 //
 // NOTE: the first element (the first switch out of srcId) is the complete
 // path, but is *not* part of the wire-format SRH segment list -- that hop
@@ -390,18 +444,41 @@ inline Ptr<UniformRandomVariable> source_routing_rand;
 // that want the true, complete path a packet takes -- e.g. the expected-hit
 // oracle, RdmaHw::RecordExpectedFlowHits -- use the full return value as-is.
 inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
-                                              uint32_t firstHopId) {
+                                              uint32_t firstHopId, uint64_t flowKey) {
   std::vector<uint16_t> path;
   Ptr<Node> src = NodeList::GetNode(srcId);
   Ptr<Node> dst = NodeList::GetNode(dstId);
   if (src == dst)
     return path;
 
-  auto pickNext = [](const vector<Ptr<Node>>& candidates) -> Ptr<Node> {
-    if (candidates.size() == 1)
-      return candidates[0];
+  std::lock_guard<std::mutex> lock(source_routing_mutex);
+  auto ensureRand = []() {
     if (!source_routing_rand)
       source_routing_rand = CreateObject<UniformRandomVariable>();
+  };
+
+  auto pickNext = [&](Ptr<Node> curNode, const vector<Ptr<Node>>& candidates) -> Ptr<Node> {
+    if (candidates.size() == 1)
+      return candidates[0];
+    ensureRand();
+    if (sr_spray_mode == SrSprayMode::JSQ2) {
+      const uint32_t nCand = static_cast<uint32_t>(candidates.size());
+      const uint32_t i = source_routing_rand->GetInteger(0, nCand - 1);
+      const uint32_t j = (i + 1 + source_routing_rand->GetInteger(0, nCand - 2)) % nCand;
+      const uint32_t qi = SrPortQueueBytes(curNode, candidates[i]);
+      const uint32_t qj = SrPortQueueBytes(curNode, candidates[j]);
+      Ptr<Node> chosen;
+      if (qi < qj)
+        chosen = candidates[i];
+      else if (qj < qi)
+        chosen = candidates[j];
+      else
+        chosen = source_routing_rand->GetInteger(0, 1) == 0 ? candidates[i] : candidates[j];
+      const uint64_t nowNs = Simulator::Now().GetNanoSeconds();
+      sr_jsq2_inflight[{curNode->GetId(), chosen->GetId()}].push_back(
+          nowNs + SrPortInflightWindowNs(curNode, chosen));
+      return chosen;
+    }
     return candidates[source_routing_rand->GetInteger(0, candidates.size() - 1)];
   };
 
@@ -413,17 +490,51 @@ inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
     return path;
   // The first hop is NOT a free choice: the packet leaves through whichever NIC
   // RdmaHw::GetNicIdxOfQp already picked, which fixes the switch it lands on.
-  // Sampling it here instead made path[0] a guess -- harmless on a single-ToR
-  // topology where there is only one candidate, but wrong about half the time
-  // on a dual-ToR one, which mis-credited the first hop in both the telemetry
-  // header and the expected-hit oracle. The caller passes the real peer node;
-  // we only fall back to sampling if it could not be resolved.
   Ptr<Node> cur;
   if (firstHopId != UINT32_MAX) {
     cur = NodeList::GetNode(firstHopId);
   } else {
-    cur = pickNext(srcDstIt->second);
+    cur = pickNext(src, srcDstIt->second);
   }
+
+  if (sr_spray_mode == SrSprayMode::EQUAL_SPLIT) {
+    const uint32_t fhId = cur->GetId();
+    auto key = std::make_pair(fhId, dstId);
+    auto pit = sr_equal_split_paths.find(key);
+    if (pit == sr_equal_split_paths.end()) {
+      std::vector<std::vector<uint16_t>> allPaths;
+      std::vector<uint16_t> curPath{static_cast<uint16_t>(fhId)};
+      std::function<void(Ptr<Node>)> dfs = [&](Ptr<Node> node) {
+        if (node == dst) {
+          allPaths.push_back(curPath);
+          return;
+        }
+        auto a = nextHop.find(node);
+        if (a == nextHop.end())
+          return;
+        auto b = a->second.find(dst);
+        if (b == a->second.end())
+          return;
+        for (Ptr<Node> nx : b->second) {
+          if (curPath.size() >= SrHeader::maxSegments)
+            return;
+          curPath.push_back(static_cast<uint16_t>(nx->GetId()));
+          dfs(nx);
+          curPath.pop_back();
+        }
+      };
+      if (fhId != dstId)
+        dfs(cur);
+      else
+        allPaths.push_back(curPath);
+      pit = sr_equal_split_paths.emplace(key, std::move(allPaths)).first;
+    }
+    if (!pit->second.empty()) {
+      uint64_t& rr = sr_equal_split_rr[std::make_tuple(srcId, fhId, dstId, flowKey)];
+      return pit->second[rr++ % pit->second.size()];
+    }
+  }
+
   path.push_back(static_cast<uint16_t>(cur->GetId()));
 
   while (cur != dst) {
@@ -433,7 +544,7 @@ inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
     auto dstIt = it->second.find(dst);
     if (dstIt == it->second.end() || dstIt->second.empty())
       break;
-    Ptr<Node> next = pickNext(dstIt->second);
+    Ptr<Node> next = pickNext(cur, dstIt->second);
     path.push_back(static_cast<uint16_t>(next->GetId()));
     cur = next;
   }
@@ -1087,6 +1198,10 @@ inline void TakeDownLink(NodeContainer n, Ptr<Node> a, Ptr<Node> b) {
   nextHop.clear();
   CalculateRoutes(n);
   {
+    std::lock_guard<std::mutex> g(source_routing_mutex);
+    sr_equal_split_paths.clear();
+  }
+  {
     std::lock_guard<std::mutex> g(ActiveMeasurement::Get().m_mutex);
     meas_topology.path_cache.clear();
   }
@@ -1250,6 +1365,20 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
       uint32_t v;
       conf >> v;
       source_routing = v;
+    } else if (key.compare("SR_SPRAY_MODE") == 0) {
+      std::string v;
+      conf >> v;
+      if (v == "RANDOM")
+        sr_spray_mode = SrSprayMode::RANDOM;
+      else if (v == "JSQ2")
+        sr_spray_mode = SrSprayMode::JSQ2;
+      else if (v == "EQUAL_SPLIT")
+        sr_spray_mode = SrSprayMode::EQUAL_SPLIT;
+      else {
+        std::cout << "ERROR: SR_SPRAY_MODE must be RANDOM, JSQ2, or EQUAL_SPLIT, got '" << v
+                  << "'" << std::endl;
+        exit(1);
+      }
     } else if (key.compare("ENABLE_EXPECTED_FLOW_HIT_TRACKING") == 0) {
       uint32_t v;
       conf >> v;
