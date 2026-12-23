@@ -36,7 +36,7 @@ python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/ss --ca
 python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub --case ls-congestion,ss-loss-equal-split
 ```
 
-### Test cases (28 total)
+### Test cases (29 total)
 
 | Group | Case | Topology & Scenario | Expected Outcome |
 | :--- | :--- | :--- | :--- |
@@ -60,6 +60,7 @@ python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub
 | `spraysense` | `ss-clean-equal-split`, `ss-loss-equal-split` | 4-leaf/4-spine, `SR_SPRAY_MODE EQUAL_SPLIT`, clean / 5% loss on `(5,9)` | Zero variance (`\|cnt-exp\| <= 2`); faulty link localized |
 | `spraysense` | `ss-slow-spine-jsq2`, `ss-slow-spine-equal-split` | Clean, one spine with 5 us links instead of 1 us | 0 false positives |
 | `spraysense` | `ss-missing-link-jsq2`, `ss-missing-link-jsq2-noprio` | Clean, one known-missing link and competing flows (Paper Fig. 3) | 0 false positives with prioritization, false positives without |
+| `spraysense` | `ss-ring-localize` | Single ring over 4 leaves, `JSQ2`, 5% loss on `(5,9)` | Link localized from the leaf's incoming and outgoing flows (Paper Fig. 5) |
 | `spraysense` | `ss-pfc-discard` | 8-host Leaf-Spine, slow link `(9,12)`, no send window: spine `12` pauses the source leaf | Flow hit by PFC is discarded once and never tested; other flows are measured |
 
 ## Enabling OPP or SpraySense in your own simulation
@@ -86,8 +87,10 @@ MEAS_PERIOD 0
 | `MEAS_OUTPUT_FILE` | `meas.csv` | filename | Per-task / per-test measurement log (prefixed by `-r <run_name>`) |
 | `MEAS_REPORT_FILE` | `meas_report.csv` | filename | Anomaly & round event report (prefixed by `-r <run_name>`) |
 | `OPP_PROBE_SIZE` | `100` | bytes | Wire size of OPP probe/ACK packets (excluding SRv6 header) |
-| `OPP_M_INTRA` | `10` | count | Concurrent tokens per intra-rack `(srcTor, dstTor)` group |
-| `OPP_M_INTER` | `10` | count | Concurrent tokens per inter-rack `(srcTor, dstTor)` group |
+| `OPP_M_INTRA` | `10` | count | Concurrent tokens per source ToR, intra-rack probes (Paper `m1`) |
+| `OPP_M_INTER` | `10` | count | Concurrent tokens per `(srcTor, dstTor)` in Leaf-spine, per source ToR for intra-PoD probes in Fat-tree (Paper `m2`) |
+| `OPP_M_INTER_POD` | `1` | count | Concurrent tokens per `(srcTor, destination PoD)` in Fat-tree (Paper `m3`) |
+| `OPP_M_SWITCHLESS` | `1` | count | Concurrent tokens per source ToR in switchless topologies (Paper `m`) |
 | `OPP_T_EXPIRE` | `10000` | us | Per-hop OP cache expiration base (`remHop * OPP_T_EXPIRE`) |
 | `OPP_T_QDELAY` | `100` | us | Queueing delay threshold for reporting `CONGESTION` |
 | `OPP_HOST_PROC_DELAY` | `0` | ns | Destination host processing delay before replying with OPP ACK |

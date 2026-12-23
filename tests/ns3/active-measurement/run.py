@@ -339,6 +339,14 @@ def make_cases():
             extra='SR_SPRAY_MODE JSQ2\nSS_PRIORITIZE 0\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
             expect_false_positives=True,
         ),
+        # One ring: each leaf only talks to its two neighbours (Paper Fig. 5, §5.5)
+        'ss-ring-localize': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9)),
+            tp=4, msg_mb=48,
+            extra='SR_SPRAY_MODE JSQ2\nSS_SENSITIVITY 1.2\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+            expected_loss=(5, 9), must_detect=True,
+        ),
         # Spine 12 -> leaf 9 is 4x slower: without a send window its queue grows until
         # spine 12 pauses the source leaves.
         'ss-pfc-discard': dict(

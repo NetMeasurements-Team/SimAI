@@ -1617,6 +1617,10 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
       conf >> ActiveMeasurement::Get().cfg.oppMIntra;
     } else if (key.compare("OPP_M_INTER") == 0) {
       conf >> ActiveMeasurement::Get().cfg.oppMInter;
+    } else if (key.compare("OPP_M_INTER_POD") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.oppMInterPod;
+    } else if (key.compare("OPP_M_SWITCHLESS") == 0) {
+      conf >> ActiveMeasurement::Get().cfg.oppMSwitchless;
     } else if (key.compare("OPP_T_EXPIRE") == 0) {
       uint64_t us;
       conf >> us;
