@@ -45,6 +45,22 @@ def build_leaf_spine(leaves=4, spines=4, hosts_per_leaf=1, loss_link=None, loss_
     return n_hosts, switch_ids, links
 
 
+def build_leaf_spine_slow_spine():
+    # healthy 4x4 Leaf-Spine; every link of spine 11 has 5 us instead of 1 us of delay
+    n_hosts, switch_ids, links = build_leaf_spine(4, 4, 1)
+    return n_hosts, switch_ids, [(a, b, bw, '0.005ms' if b == 11 else lat, err) for a, b, bw, lat, err in links]
+
+
+def build_leaf_spine_missing_link():
+    # SpraySense Fig. 3: link 10-13 is a known failure (absent), and flows from the same
+    # source leaf go to leaf 10 (3 spines) and to another leaf (4 spines) at the same time
+    leaf_of = [8, 8, 9, 10, 10, 9, 11, 11]
+    links = [(h, l, '100Gbps', '0.001ms', 0.0) for h, l in enumerate(leaf_of)]
+    links += [(l, s, '100Gbps', '0.001ms', 0.0)
+              for l in range(8, 12) for s in range(12, 16) if (l, s) != (10, 13)]
+    return 8, list(range(8, 16)), links
+
+
 def build_fattree_k4(loss_link=None, loss_rate=0.05):
     # k=4 Fat-Tree: 16 hosts (0..15), 8 ToR (16..23), 8 Agg (24..31), 4 Core (32..35)
     n_hosts = 16
@@ -190,7 +206,8 @@ def make_cases():
         'ls-opp-pairs': dict(
             group='features',
             topo=lambda: build_leaf_spine(4, 4, 2),
-            tp=2, msg_mb=8, extra=BASE_CLEAN + 'OPP_PAIRS [(0,1),(0,2)]\n',
+            tp=2, msg_mb=8, extra=BASE_CLEAN + 'OPP_PAIRS [(0,1),(0,2)]\n'
+            '# OPP_PAIRS [(0,4)]\nHAS_WIN 1  // OPP_PAIRS [(0,6)]\n',  # comments are ignored
             stateful=4, stateless=4, expect_pairs={(0, 1): {1}, (0, 2): {4}},
         ),
         'ls-opp-pairs-no-qp': dict(
@@ -265,39 +282,112 @@ def make_cases():
         ),
         'ss-loss-random': dict(
             group='spraysense', measurement='SPRAYSENSE',
-            topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9)),
+            topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9), loss_rate=0.08),
             tp=2, msg_mb=64,
             extra='SR_SPRAY_MODE RANDOM\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
-            expected_loss=(5, 9), must_detect=False,
+            expected_loss=(5, 9), must_detect=True,
         ),
         'ss-clean-jsq2': dict(
             group='spraysense', measurement='SPRAYSENSE',
             topo=lambda: build_leaf_spine(4, 4, 1),
             tp=2, msg_mb=64,
-            extra='SR_SPRAY_MODE JSQ2\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+            extra='SR_SPRAY_MODE JSQ2\nSS_SENSITIVITY 1.2\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
         ),
         'ss-loss-jsq2': dict(
             group='spraysense', measurement='SPRAYSENSE',
             topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9)),
             tp=2, msg_mb=64,
-            extra='SR_SPRAY_MODE JSQ2\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
-            expected_loss=(5, 9), must_detect=False,
+            extra='SR_SPRAY_MODE JSQ2\nSS_SENSITIVITY 1.2\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+            expected_loss=(5, 9), must_detect=True,
         ),
         'ss-clean-equal-split': dict(
             group='spraysense', measurement='SPRAYSENSE',
             topo=lambda: build_leaf_spine(4, 4, 1),
-            tp=2, msg_mb=4,
-            extra='SR_SPRAY_MODE EQUAL_SPLIT\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\n',
+            tp=2, msg_mb=32,
+            extra='SR_SPRAY_MODE EQUAL_SPLIT\nSS_SENSITIVITY 1.0\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
             check_zero_var=True,
         ),
         'ss-loss-equal-split': dict(
             group='spraysense', measurement='SPRAYSENSE',
             topo=lambda: build_leaf_spine(4, 4, 1, loss_link=(5, 9)),
-            tp=2, msg_mb=4,
-            extra='SR_SPRAY_MODE EQUAL_SPLIT\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\n',
+            tp=2, msg_mb=32,
+            extra='SR_SPRAY_MODE EQUAL_SPLIT\nSS_SENSITIVITY 1.0\nRTO 1\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
             expected_loss=(5, 9), must_detect=True,
         ),
+        'ss-slow-spine-jsq2': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=build_leaf_spine_slow_spine,
+            tp=2, msg_mb=64,
+            extra='SR_SPRAY_MODE JSQ2\nSS_SENSITIVITY 1.2\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+        ),
+        'ss-slow-spine-equal-split': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=build_leaf_spine_slow_spine,
+            tp=2, msg_mb=32,
+            extra='SR_SPRAY_MODE EQUAL_SPLIT\nSS_SENSITIVITY 1.0\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+        ),
+        'ss-missing-link-jsq2': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=build_leaf_spine_missing_link,
+            tp=2, msg_mb=64,
+            extra='SR_SPRAY_MODE JSQ2\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+        ),
+        'ss-missing-link-jsq2-noprio': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=build_leaf_spine_missing_link,
+            tp=2, msg_mb=64,
+            extra='SR_SPRAY_MODE JSQ2\nSS_PRIORITIZE 0\nRETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 8000\n',
+            expect_false_positives=True,
+        ),
+        # Spine 12 -> leaf 9 is 4x slower: without a send window its queue grows until
+        # spine 12 pauses the source leaves.
+        'ss-pfc-discard': dict(
+            group='spraysense', measurement='SPRAYSENSE',
+            topo=lambda: build_leaf_spine(4, 4, 2, slow_links={(9, 12)}),
+            tp=2, msg_mb=16,
+            extra='SR_SPRAY_MODE RANDOM\nHAS_WIN 0\nBUFFER_SIZE 8\n'
+                  'RETRANSMISSION_MODE SELECTIVE_REPEAT\nMEAS_PERIOD 0\nSS_MIN_PKTS_PER_PATH 1000\n',
+            expect_pfc_discard=True,
+        ),
     }
+
+
+def check_pfc_discard(folder, out, rep):
+    # run.pfc.txt: time, node, node type, port, 1 = pause / 0 = resume, logged where the frame arrives.
+    # Hosts are wired first, so ports 1..2 of a leaf face hosts and the others face spines.
+    paused = {}
+    for l in (folder / 'run.pfc.txt').read_text().splitlines():
+        t, node, _, port, typ = map(int, l.split()[:5])
+        if typ == 1 and 8 <= node < 12 and port > 2:
+            paused.setdefault(node, t)
+    if not paused:
+        raise ValueError('no PFC pause reached a source-leaf uplink')
+    selected = {r.split('flow=')[1] for r in rep[1:] if ',SELECT,' in r}
+    discarded, measured = {}, set()
+    for r in out[1:]:
+        f = r.split(',', 11)
+        if f[0] != 'SS_FLOW':
+            continue
+        flow = f[11].split('flow=')[1].split()[0]
+        if f[10] == 'MEASURED':
+            measured.add(flow)
+        elif flow in discarded:
+            raise ValueError(f'flow {flow} discarded more than once')
+        else:
+            discarded[flow] = (int(f[2]), int(f[1]))
+    if not discarded or not measured:
+        raise ValueError(f'expected discarded and measured flows, got {len(discarded)} and {len(measured)}')
+    if measured & discarded.keys():
+        raise ValueError(f'discarded flows were still measured: {measured & discarded.keys()}')
+    if selected != measured | discarded.keys():
+        raise ValueError(f'selected flows neither measured nor discarded: {selected - measured - discarded.keys()}')
+    for flow, (leaf, t) in discarded.items():
+        if leaf not in paused or t < paused[leaf]:
+            raise ValueError(f'flow {flow} discarded at leaf {leaf} without a PFC pause')
+    n_tests = sum(r.startswith('SS_TEST,') for r in out[1:])
+    if n_tests != 4 * len(measured):
+        raise ValueError(f'{n_tests} tests for {len(measured)} measured flows on 4 spines')
+    return dict(discarded=sorted(discarded), measured=len(measured), ss_tests=n_tests)
 
 
 def check(folder, rc, spec):
@@ -333,7 +423,10 @@ def check(folder, rc, spec):
         if not ss_tests:
             raise ValueError('no SS_TEST rows recorded')
         exp_loss = spec.get('expected_loss')
-        if exp_loss is None:
+        if spec.get('expect_false_positives'):
+            if not path_fails:
+                raise ValueError('expected path failures without prioritization, got none')
+        elif exp_loss is None:
             if path_fails or localized:
                 raise ValueError(f'false positives: path_fails={len(path_fails)} localized={localized}')
             if spec.get('check_zero_var'):
@@ -347,6 +440,8 @@ def check(folder, rc, spec):
                 raise ValueError(f'wrong localized links: {wrong}')
             if spec.get('must_detect') and not (localized & exp_dir):
                 raise ValueError(f'lossy link {exp_loss} was not localized (path_fails={len(path_fails)} localized={localized})')
+        if spec.get('expect_pfc_discard'):
+            return check_pfc_discard(folder, out, rep)
         return dict(ss_tests=len(ss_tests), path_failures=len(path_fails), localized=sorted(localized))
 
     m = re.search(r'OP cache on (\d+) switches, (\d+) stateless top-tier switches', log)

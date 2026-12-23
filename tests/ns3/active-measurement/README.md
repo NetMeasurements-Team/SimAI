@@ -36,7 +36,7 @@ python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/ss --ca
 python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub --case ls-congestion,ss-loss-equal-split
 ```
 
-### Test cases (23 total)
+### Test cases (28 total)
 
 | Group | Case | Topology & Scenario | Expected Outcome |
 | :--- | :--- | :--- | :--- |
@@ -55,9 +55,12 @@ python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub
 | `torus2d` | `torus2d-loss` | 2D Torus `4x4`, 5% loss on switch `16` <-> `17` | Exact physical `PACKET_LOSS` on `(16,17)`/`(17,16)` |
 | `torus3d` | `torus3d-clean` | 3D Torus `2x2x2` (8 hosts, 8 switches), clean | 8 stateful / 0 stateless; 0 false positives |
 | `torus3d` | `torus3d-loss` | 3D Torus `2x2x2`, 5% loss on switch `8` <-> `9` | Exact physical `PACKET_LOSS` on `(8,9)`/`(9,8)` |
-| `spraysense` | `ss-clean-random`, `ss-loss-random` | 4-leaf/4-spine, `SR_SPRAY_MODE RANDOM`, clean / 5% loss on `(5,9)` | 0 false positives; no wrong links localized |
-| `spraysense` | `ss-clean-jsq2`, `ss-loss-jsq2` | 4-leaf/4-spine, `SR_SPRAY_MODE JSQ2`, clean / 5% loss on `(5,9)` | 0 false positives; exact localization under `JSQ2` |
-| `spraysense` | `ss-clean-equal-split`, `ss-loss-equal-split` | 4-leaf/4-spine, `SR_SPRAY_MODE EQUAL_SPLIT` (4 MiB), clean / 5% loss on `(5,9)` | Zero variance (`\|cnt-exp\| <= 2`); fast localization of `(5,9)` and `(9,5)` |
+| `spraysense` | `ss-clean-random`, `ss-loss-random` | 4-leaf/4-spine, `SR_SPRAY_MODE RANDOM`, clean / 8% loss on `(5,9)` | 0 false positives; faulty link localized |
+| `spraysense` | `ss-clean-jsq2`, `ss-loss-jsq2` | 4-leaf/4-spine, `SR_SPRAY_MODE JSQ2`, `SS_SENSITIVITY 1.2`, clean / 5% loss on `(5,9)` | 0 false positives; faulty link localized |
+| `spraysense` | `ss-clean-equal-split`, `ss-loss-equal-split` | 4-leaf/4-spine, `SR_SPRAY_MODE EQUAL_SPLIT`, clean / 5% loss on `(5,9)` | Zero variance (`\|cnt-exp\| <= 2`); faulty link localized |
+| `spraysense` | `ss-slow-spine-jsq2`, `ss-slow-spine-equal-split` | Clean, one spine with 5 us links instead of 1 us | 0 false positives |
+| `spraysense` | `ss-missing-link-jsq2`, `ss-missing-link-jsq2-noprio` | Clean, one known-missing link and competing flows (Paper Fig. 3) | 0 false positives with prioritization, false positives without |
+| `spraysense` | `ss-pfc-discard` | 8-host Leaf-Spine, slow link `(9,12)`, no send window: spine `12` pauses the source leaf | Flow hit by PFC is discarded once and never tested; other flows are measured |
 
 ## Enabling OPP or SpraySense in your own simulation
 
@@ -92,8 +95,8 @@ MEAS_PERIOD 0
 | `OPP_PAIRS` | *(empty = all QPs)* | `[(src,dst),...]` | Restrict OPP probing to specific host pairs (e.g. `OPP_PAIRS [(0,1),(0,2)]`). Aborts if invalid or unmatched. |
 | `SS_PRIORITIZE` | `1` | `0` \| `1` | Isolate the measured flow in a strict-priority queue at the source leaf (Paper §3.2) |
 | `SS_PRIORITY_QUEUE` | `1` | `1..7` (`!= 3`) | Switch egress queue reserved for SpraySense prioritized flows |
-| `SS_SENSITIVITY` | `4.0` | float | Z-test sensitivity `s` (for `RANDOM`/`JSQ2`), or reordering margin in packets (for `EQUAL_SPLIT`) |
-| `SS_MIN_PKTS_PER_PATH` | `10000` (`200` for `EQUAL_SPLIT`) | packets | Minimum expected packets per path before running a statistical test |
+| `SS_SENSITIVITY` | `4.0` | float | Z-test sensitivity `s` for all spraying modes (`RANDOM`/`JSQ2`/`EQUAL_SPLIT`; lower calibrated values can be used for `JSQ2`/`EQUAL_SPLIT`, Paper §3.5, Fig. 10, Table 3) |
+| `SS_MIN_PKTS_PER_PATH` | `10000` | packets | Minimum expected packets per path before running a statistical test |
 | `SS_ANNOUNCE_SIZE` | `17` | bytes | Size of in-band flow announcement packet (Paper §3.3) |
 | `SS_RESET_INTERVAL` | `60000000` | us | Periodic reset interval for source-leaf destination bitmaps (Paper §3.4/§4.1) |
 | `SS_LOCALIZE_MIN_REPORTS` | `2` | count | Minimum distinct leaf-pair failure reports required for intersection localization (Paper §3.6) |
@@ -101,7 +104,7 @@ MEAS_PERIOD 0
 ### Topology behavior
 
 - **OPP**: `SetupActiveMeasurement()` classifies switches by BFS distance from hosts — top-tier switches (Spine / Core) are **stateless**, lower tiers (ToR / Agg) and all Torus switches are **stateful**.
-- **SpraySense**: Designed for 2-tier Leaf-Spine topologies (Paper §2); source leaves select 1 cross-leaf flow at a time in coordination-free round-robin, prioritize it in `SS_PRIORITY_QUEUE` at the source leaf only, discard measurements if PFC pauses occur (Paper §4.2), and destination leaves test per-upstream counts against the expected SRv6 distribution (`X_i < lambda - s*sqrt(lambda)` for `RANDOM`/`JSQ2`; zero-variance `X_i < lambda - flows - s` for `EQUAL_SPLIT`).
+- **SpraySense**: Designed for 2-tier Leaf-Spine topologies (Paper §2); source leaves select 1 cross-leaf flow at a time in coordination-free round-robin, prioritize it in `SS_PRIORITY_QUEUE` at the source leaf only, discard measurements if PFC pauses occur (Paper §4.2), and destination leaves test per-upstream counts against the expected SRv6 distribution using the paper's unified Z-test threshold (`X_i < lambda - s*sqrt(lambda)` for `RANDOM`, `JSQ2`, and `EQUAL_SPLIT`/RR; Paper §3.5, Fig. 10, Table 3).
 
 ## Output files
 

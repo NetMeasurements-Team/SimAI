@@ -380,49 +380,39 @@ inline std::map<std::pair<uint32_t, uint32_t>, std::vector<std::vector<uint16_t>
     sr_equal_split_paths;
 inline std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, uint64_t> sr_equal_split_rr;
 
-// JSQ2 load estimator: combines actual switch egress queue bytes (GetNBytesTotal)
-// with a transient per-link in-flight window (delay + serialization time).
-// Note on variance vs. the SpraySense paper (arXiv:2605.03702v2, App. D):
-//   This models physically faithful queue-based JSQ(2) that reacts to real
-//   congestion. On an uncongested fabric (e.g., 1 host/leaf at 100 Gbps fanning
-//   out across 8x100 Gbps spines), packets expire from the transient window
-//   after delay + tx_time (~1.3 us), so successive windows are independent and
-//   per-spine count variance is wider (std(z) ~ 0.69) than in the paper's
-//   Tofino-1 testbed (std(z) ~ 0.25-0.30, ~18k-20k pkts/spine at 1% loss).
-//   Tofino-1 cannot read egress queue depth in the ingress pipeline, so the
-//   paper approximates JSQ(2) using cumulative per-port packet counters that
-//   never reset between bursts (keeping all spines within O(log log k) packets
-//   over an entire flow, at the cost of ignoring real queue buildup).
-inline std::map<std::pair<uint32_t, uint32_t>, std::deque<uint64_t>> sr_jsq2_inflight;
+// JSQ2 load of an egress port: the bytes in its queue plus the packets already
+// routed to it that are still on their way there (the path is chosen at the host,
+// `leadNs` before the packet reaches the switch) or being serialized. A flow in the
+// strict-priority queue only competes with that queue and the control queue.
+// Note vs. SpraySense Paper App. D: this models physically faithful queue-based
+// JSQ(2) over the finite pipeline window (leadNs + txNs), whereas the paper's
+// Tofino-1 testbed approximates queues with per-VLAN counters drained by timers.
+struct SrInflight {
+  uint64_t untilNs;
+  bool prio;
+};
+inline std::map<std::pair<uint32_t, uint32_t>, std::deque<SrInflight>> sr_jsq2_inflight;
 
-inline uint64_t SrPortInflightWindowNs(Ptr<Node> node, Ptr<Node> next) {
-  auto it = nbr2if.find(node);
-  if (it == nbr2if.end())
-    return 1000;
-  auto jt = it->second.find(next);
-  if (jt == it->second.end())
-    return 1000;
-  const uint64_t bw = std::max<uint64_t>(jt->second.bw, 1);
-  const uint64_t txNs = (uint64_t(packet_payload_size) * 8ull * 1000000000ull) / bw;
-  return jt->second.delay + txNs;
+inline uint64_t SrTxNs(const Interface& itf) {
+  return (uint64_t(packet_payload_size) * 8ull * 1000000000ull) / std::max<uint64_t>(itf.bw, 1);
 }
 
-inline uint32_t SrPortQueueBytes(Ptr<Node> node, Ptr<Node> next) {
-  auto it = nbr2if.find(node);
-  if (it == nbr2if.end())
-    return 0;
-  auto jt = it->second.find(next);
-  if (jt == it->second.end())
-    return 0;
-  uint32_t qBytes = 0;
-  Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(node->GetDevice(jt->second.idx));
-  if (dev && dev->GetQueue())
-    qBytes = dev->GetQueue()->GetNBytesTotal();
+inline uint64_t SrPortLoadBytes(Ptr<Node> node, Ptr<Node> next, bool prio) {
+  uint64_t bytes = 0;
+  Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(node->GetDevice(nbr2if[node][next].idx));
+  if (dev && dev->GetQueue()) {
+    bytes = prio ? dev->GetQueue()->GetNBytes(0) +
+                       dev->GetQueue()->GetNBytes(ActiveMeasurement::Get().cfg.ssPrioQueue)
+                 : dev->GetQueue()->GetNBytesTotal();
+  }
   const uint64_t nowNs = Simulator::Now().GetNanoSeconds();
   auto& dq = sr_jsq2_inflight[{node->GetId(), next->GetId()}];
-  while (!dq.empty() && dq.front() <= nowNs)
+  while (!dq.empty() && dq.front().untilNs <= nowNs)
     dq.pop_front();
-  return qBytes + static_cast<uint32_t>(dq.size() * packet_payload_size);
+  for (const auto& e : dq)
+    if (e.untilNs > nowNs && (!prio || e.prio))
+      bytes += packet_payload_size;
+  return bytes;
 }
 
 // Per-packet path selector for SOURCE_ROUTING. Walks the shortest-path DAG
@@ -443,7 +433,8 @@ inline uint32_t SrPortQueueBytes(Ptr<Node> node, Ptr<Node> next) {
 // that want the true, complete path a packet takes -- e.g. the expected-hit
 // oracle, RdmaHw::RecordExpectedFlowHits -- use the full return value as-is.
 inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
-                                              uint32_t firstHopId, uint64_t flowKey) {
+                                              uint32_t firstHopId, uint64_t flowKey,
+                                              bool prio) {
   std::vector<uint16_t> path;
   Ptr<Node> src = NodeList::GetNode(srcId);
   Ptr<Node> dst = NodeList::GetNode(dstId);
@@ -456,6 +447,7 @@ inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
       source_routing_rand = CreateObject<UniformRandomVariable>();
   };
 
+  uint64_t leadNs = 0;  // from the host to the switch that makes the next choice
   auto pickNext = [&](Ptr<Node> curNode, const vector<Ptr<Node>>& candidates) -> Ptr<Node> {
     if (candidates.size() == 1)
       return candidates[0];
@@ -464,8 +456,10 @@ inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
       const uint32_t nCand = static_cast<uint32_t>(candidates.size());
       const uint32_t i = source_routing_rand->GetInteger(0, nCand - 1);
       const uint32_t j = (i + 1 + source_routing_rand->GetInteger(0, nCand - 2)) % nCand;
-      const uint32_t qi = SrPortQueueBytes(curNode, candidates[i]);
-      const uint32_t qj = SrPortQueueBytes(curNode, candidates[j]);
+      // only the source leaf prioritizes the measured flow
+      const bool isPrio = prio && curNode->GetId() == firstHopId;
+      const uint64_t qi = SrPortLoadBytes(curNode, candidates[i], isPrio);
+      const uint64_t qj = SrPortLoadBytes(curNode, candidates[j], isPrio);
       Ptr<Node> chosen;
       if (qi < qj)
         chosen = candidates[i];
@@ -475,7 +469,7 @@ inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
         chosen = source_routing_rand->GetInteger(0, 1) == 0 ? candidates[i] : candidates[j];
       const uint64_t nowNs = Simulator::Now().GetNanoSeconds();
       sr_jsq2_inflight[{curNode->GetId(), chosen->GetId()}].push_back(
-          nowNs + SrPortInflightWindowNs(curNode, chosen));
+          {nowNs + leadNs + SrTxNs(nbr2if[curNode][chosen]), isPrio});
       return chosen;
     }
     return candidates[source_routing_rand->GetInteger(0, candidates.size() - 1)];
@@ -536,6 +530,11 @@ inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
 
   path.push_back(static_cast<uint16_t>(cur->GetId()));
 
+  auto addLead = [&](Ptr<Node> a, Ptr<Node> b) {
+    const Interface& itf = nbr2if[a][b];
+    leadNs += itf.delay + SrTxNs(itf) + uint64_t(switch_fw_delay * 1000);
+  };
+  addLead(src, cur);
   while (cur != dst) {
     auto it = nextHop.find(cur);
     if (it == nextHop.end())
@@ -545,6 +544,7 @@ inline std::vector<uint16_t> BuildSourceRoute(uint32_t srcId, uint32_t dstId,
       break;
     Ptr<Node> next = pickNext(cur, dstIt->second);
     path.push_back(static_cast<uint16_t>(next->GetId()));
+    addLead(cur, next);
     cur = next;
   }
   return path;
@@ -1300,10 +1300,21 @@ inline uint64_t get_nic_rate(const NodeContainer &n) {
 }
 
 inline bool ReadConf(const string& network_topo, const string& network_conf, const string& run_name) {
-  std::ifstream conf;
-  conf.open(network_conf);
-  if (!conf.is_open()) {
+  std::ifstream conf_file(network_conf);
+  if (!conf_file.is_open()) {
     return false;
+  }
+  // Drop comments: '#' or '//' at the start of a line or after a blank.
+  std::stringstream conf;
+  for (std::string line; std::getline(conf_file, line);) {
+    for (size_t i = 0; i < line.size(); i++) {
+      if ((i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t') &&
+          (line[i] == '#' || line.compare(i, 2, "//") == 0)) {
+        line.resize(i);
+        break;
+      }
+    }
+    conf << line << '\n';
   }
   topology_file = network_topo;
   meas_run_name = run_name;
@@ -1645,7 +1656,6 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
       ActiveMeasurement::Get().cfg.ssSensitivityExplicit = true;
     } else if (key.compare("SS_MIN_PKTS_PER_PATH") == 0) {
       conf >> ActiveMeasurement::Get().cfg.ssMinPkts;
-      ActiveMeasurement::Get().cfg.ssMinPktsExplicit = true;
     } else if (key.compare("SS_ANNOUNCE_SIZE") == 0) {
       conf >> ActiveMeasurement::Get().cfg.ssAnnounceSize;
     } else if (key.compare("SS_RESET_INTERVAL") == 0) {
@@ -1683,7 +1693,6 @@ inline bool ReadConf(const string& network_topo, const string& network_conf, con
     }
     fflush(stdout);
   }
-  conf.close();
   if (expected_flow_hit_tracking && !source_routing) {
     std::cout << "WARNING: ENABLE_EXPECTED_FLOW_HIT_TRACKING is set but "
                  "ENABLE_SOURCE_ROUTING is not -- hosts never learn a packet's "
@@ -1796,9 +1805,6 @@ inline void SetupActiveMeasurement() {
     std::cout << "active measurement: OP cache on " << stateful << " switches, " << stateless
               << " stateless top-tier switches" << std::endl;
   } else if (am.cfg.type == MeasType::SPRAYSENSE) {
-    am.cfg.ssEqualSplit = (sr_spray_mode == SrSprayMode::EQUAL_SPLIT);
-    if (am.cfg.ssEqualSplit && !am.cfg.ssMinPktsExplicit)
-      am.cfg.ssMinPkts = 200;
     if (sr_spray_mode == SrSprayMode::JSQ2 && !am.cfg.ssSensitivityExplicit) {
       std::cout << "WARNING: SpraySense with SR_SPRAY_MODE JSQ2 is currently using the safe "
                    "Binomial bound (SS_SENSITIVITY=" << am.cfg.ssSensitivity
