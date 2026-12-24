@@ -51,6 +51,14 @@ def build_leaf_spine_slow_spine():
     return n_hosts, switch_ids, [(a, b, bw, '0.005ms' if b == 11 else lat, err) for a, b, bw, lat, err in links]
 
 
+def build_dual_tor(loss_link=None):
+    # every host has two NICs, on two leaves of the same plane (AlibabaHPN / DCN+ dual ToR)
+    links = [(h, l, '100Gbps', '0.001ms', 0.0) for h in range(4) for l in ((4, 5) if h < 2 else (6, 7))]
+    links += [(l, s, '100Gbps', '0.001ms', 0.05 if (l, s) == loss_link else 0.0)
+              for l in range(4, 8) for s in (8, 9)]
+    return 4, list(range(4, 10)), links
+
+
 def build_leaf_spine_missing_link():
     # SpraySense Fig. 3: link 10-13 is a known failure (absent), and flows from the same
     # source leaf go to leaf 10 (3 spines) and to another leaf (4 spines) at the same time
@@ -196,6 +204,13 @@ def make_cases():
             topo=lambda: build_leaf_spine(4, 4, 2, loss_link=(0, 8)),
             tp=2, msg_mb=16, extra=BASE_LOSS,
             stateful=4, stateless=4, expected_loss=(0, 8), expect_logical=False,
+        ),
+        # Two leaves of the destination are behind the same uplink: the right one must be blamed.
+        'ls-loss-dual-tor': dict(
+            group='leaf-spine',
+            topo=lambda: build_dual_tor(loss_link=(4, 8)),
+            tp=2, msg_mb=32, extra='RETRANSMISSION_MODE SELECTIVE_REPEAT\n' + BASE_LOSS,
+            stateful=4, stateless=2, expected_loss=(4, 8), expect_logical=True,
         ),
         'ls-congestion': dict(
             group='features',

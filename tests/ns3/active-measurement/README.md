@@ -2,6 +2,28 @@
 
 Regression test and usage guide for **OmniPath Ping (OPP)** active measurement over SRv6 source routing in SimAI (`ns-3` backend).
 
+## Supported topologies
+
+| Topology | OPP | SpraySense |
+| :--- | :--- | :--- |
+| Leaf-Spine (2-tier Fat-Tree) | Yes | Yes |
+| Spectrum-X, DCN+ (single ToR) | Yes | Yes |
+| AlibabaHPN, dual plane (`--dp`) | Yes | Yes |
+| AlibabaHPN single plane, DCN+ dual ToR (`--dt`) | Yes | Yes (dual-homed hosts are not discussed in the paper) |
+| 3-tier Fat-Tree | Yes | **Partial**, outside the paper (§6: future work): ToR-Agg links are named, Agg-Core losses only give `PATH_FAILURE` |
+| 2D / 3D Torus | Yes | **No** |
+
+> SpraySense does not check the topology: on an unsupported one it runs and may report no failure even when a link is lossy.
+
+> With only 2 uplinks per switch (2-spine Leaf-Spine, `k=4` Fat-Tree) SpraySense can miss even heavy losses: a lost ACK makes the sender resend a packet that had arrived, and these duplicates fill the gap left by the lost data.
+
+SpraySense also needs:
+
+- uplinks of equal speed, since the test expects an equal share of packets on every spine;
+- traffic between at least three leaves to name the faulty link (`LINK_LOCALIZED`); with only two, it reports just the path (`PATH_FAILURE`).
+
+OPP names the exact link, except across a stateless Spine or Core, where it reports the whole segment (`PACKET_LOSS_LOGICAL_LINK`, e.g. Leaf-Spine-Leaf). SpraySense cannot detect losses on host links, and neither detector sees a link that no active flow uses.
+
 ## Running the regression suite
 
 Build the simulator binary (for example `ns3.36.1-AstraSimNetwork` or `bin/SimAI_simulator`), then run [run.py](run.py):
@@ -36,12 +58,13 @@ python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/ss --ca
 python3 tests/ns3/active-measurement/run.py --binary <bin> --output /tmp/opp-sub --case ls-congestion,ss-loss-equal-split
 ```
 
-### Test cases (29 total)
+### Test cases (30 total)
 
 | Group | Case | Topology & Scenario | Expected Outcome |
 | :--- | :--- | :--- | :--- |
 | `leaf-spine` | `clean-opp`, `clean-opp-sr` | 4 leaves, 4 spines, 4 hosts (1/leaf), clean (GBN / SR) | 4 stateful / 4 stateless; 0 false positives |
 | `leaf-spine` | `loss-opp`, `loss-opp-sr` | 4 leaves, 4 spines, 4 hosts, 5% loss on `(5,9)` (GBN / SR) | `PACKET_LOSS_LOGICAL_LINK` containing `(5,9)`/`(9,5)` |
+| `leaf-spine` | `ls-loss-dual-tor` | 4 dual-homed hosts, 4 leaves, 2 spines, 5% loss on `(4,8)` | `PACKET_LOSS_LOGICAL_LINK` always contains `(4,8)` |
 | `leaf-spine` | `ls-loss-access` | 4 leaves, 4 spines, 8 hosts (2/leaf), 5% loss on host `0` <-> leaf `8` | Exact physical `PACKET_LOSS` on `(0,8)`/`(8,0)` |
 | `features` | `ls-congestion` | 8-host Leaf-Spine (2 spines), 25 Gbps uplinks `(8,12..13)`, `OPP_T_QDELAY 1` | `CONGESTION` on congested uplinks (stateless spine preserves uplink qdelay) |
 | `features` | `ls-opp-pairs` | 8-host Leaf-Spine, `OPP_PAIRS [(0,1),(0,2)]` | Probes only `(0,1)` (1 intra-rack path) and `(0,2)` (4 inter-rack paths) |
@@ -122,22 +145,18 @@ When invoked with `-r <run>`, the simulator writes `<run>.<MEAS_OUTPUT_FILE>` an
 
 ## Calibrating SpraySense for `JSQ2`
 
-By default, SpraySense uses the conservative Binomial bound (`SS_SENSITIVITY 4.0`), which guarantees ~0% false positives on any topology and prints a warning when `SR_SPRAY_MODE JSQ2` is active without an explicit `SS_SENSITIVITY`. To compute a tighter topology-specific `(SS_SENSITIVITY, SS_MIN_PKTS_PER_PATH)` bound (Paper §5.3), run [calibrate_jsq2.py](calibrate_jsq2.py):
+By default, SpraySense uses the conservative Binomial bound (`SS_SENSITIVITY 4.0`), which guarantees ~0% false positives on any supported topology and prints a warning when `SR_SPRAY_MODE JSQ2` is active without an explicit `SS_SENSITIVITY`. To compute a tighter topology-specific `(SS_SENSITIVITY, SS_MIN_PKTS_PER_PATH)` bound (Paper §5.3), run [calibrate_jsq2.py](calibrate_jsq2.py):
 
 ```bash
-# Auto-calibrate on a custom topology file and verify against 5% link loss
+# Auto-calibrate on a custom 2-tier topology file and verify against 5% link loss
 python3 tests/ns3/active-measurement/calibrate_jsq2.py \
   --binary ns-3-alibabacloud/simulation/build/scratch/ns3.36.1-AstraSimNetwork \
   --topo path/to/topo.txt \
   --verify-loss 0.05
 
-# Or generate a 2-tier Leaf-Spine or 3-tier Fat-Tree topology directly
+# Or generate a Leaf-Spine topology directly
 python3 tests/ns3/active-measurement/calibrate_jsq2.py \
   --binary ns-3-alibabacloud/simulation/build/scratch/ns3.36.1-AstraSimNetwork \
   --leaves 4 --spines 4 --hosts-per-leaf 1 \
   --verify-loss 0.05
-
-python3 tests/ns3/active-measurement/calibrate_jsq2.py \
-  --binary ns-3-alibabacloud/simulation/build/scratch/ns3.36.1-AstraSimNetwork \
-  --fattree-k 4 --msg-mb 16
 ```

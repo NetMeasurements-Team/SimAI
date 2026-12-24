@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Automatic SpraySense JSQ2 sensitivity (SS_SENSITIVITY) and Pmin calibrator.
 
-Supports both 2-tier Leaf-Spine and 3-tier Fat-Tree (Clos) topologies, as well as
-any custom topo.txt. Implements the offline calibration procedure from SpraySense §5.3:
+Supports 2-tier Leaf-Spine topologies, generated or from a custom topo.txt (SpraySense
+does not support 3-tier or switchless ones). Implements the offline calibration
+procedure from SpraySense §5.3:
   1. Runs a clean baseline simulation on the target topology with SR_SPRAY_MODE JSQ2.
   2. Measures the empirical Z-score distribution (worst healthy z_min and empirical
      variance ratio c = std(z)) and effective per-flow split factor k from run.meas.csv.
   3. Recommends a topology-specific SS_SENSITIVITY (s) and per-loss-rate
      SS_MIN_PKTS_PER_PATH (Pmin) + flow size table.
-  4. Optionally verifies the calibrated parameters against an injected Tier-1<->Tier-2
-     fabric link loss (--verify-loss).
+  4. Optionally verifies the calibrated parameters against an injected Leaf<->Spine
+     link loss (--verify-loss).
 
 Stdlib only.
 """
@@ -43,7 +44,7 @@ def parse_topo(topo_path: Path):
         adj.setdefault(b, set()).add(a)
 
     # BFS tiering from hosts (matches SetupActiveMeasurement in common.h):
-    # tier 1 = ToR/Leaf, tier 2 = Spine (2-tier) or Agg (3-tier), tier 3 = Core (3-tier).
+    # tier 1 = Leaf, tier 2 = Spine; any other depth is not a Leaf-Spine.
     host_ids = set(range(n_nodes)) - switch_ids
     dist = {h: 0 for h in host_ids}
     q = deque(host_ids)
@@ -59,19 +60,13 @@ def parse_topo(topo_path: Path):
             tiers.setdefault(dist[sw], set()).add(sw)
     max_tier = max(tiers.keys()) if tiers else 0
 
-    # Pick a Tier-1 <-> Tier-2 link (ToR<->Spine in 2-tier, ToR<->Agg in 3-tier),
-    # falling back to any inter-switch link for flat topologies.
+    # Pick a Leaf <-> Spine link for --verify-loss.
     t1, t2 = tiers.get(1, set()), tiers.get(2, set())
     fabric_link = None
     for a, b, *_ in links:
         if (a in t1 and b in t2) or (b in t1 and a in t2):
             fabric_link = (a, b)
             break
-    if fabric_link is None:
-        for a, b, *_ in links:
-            if a in switch_ids and b in switch_ids:
-                fabric_link = (a, b)
-                break
     return n_hosts, n_switches, max_tier, tiers, fabric_link
 
 
@@ -87,35 +82,6 @@ def generate_leaf_spine_topo(path: Path, leaves: int, spines: int, hosts_per_lea
     with open(path, 'w') as f:
         f.write(f"{n_hosts + leaves + spines} 1 0 {leaves + spines} {len(links)} A100\n")
         f.write(' '.join(map(str, range(leaf0, spine0 + spines))) + '\n')
-        for a, b, bw, lat, err in links:
-            f.write(f"{a} {b} {bw} {lat} {err}\n")
-
-
-def generate_fattree_topo(path: Path, k: int):
-    if k < 2 or k % 2 != 0:
-        raise ValueError(f"Fat-Tree k must be an even integer >= 2, got {k}")
-    half = k // 2
-    n_hosts = k * half * half
-    n_tor = k * half
-    n_agg = k * half
-    n_core = half * half
-    tor0 = n_hosts
-    agg0 = tor0 + n_tor
-    core0 = agg0 + n_agg
-    n_switches = n_tor + n_agg + n_core
-    links = []
-    for h in range(n_hosts):
-        links.append((h, tor0 + h // half, '100Gbps', '0.001ms', 0.0))
-    for p in range(k):
-        for t in range(half):
-            for a in range(half):
-                links.append((tor0 + p * half + t, agg0 + p * half + a, '100Gbps', '0.001ms', 0.0))
-        for a in range(half):
-            for c in range(half):
-                links.append((agg0 + p * half + a, core0 + a * half + c, '100Gbps', '0.001ms', 0.0))
-    with open(path, 'w') as f:
-        f.write(f"{n_hosts + n_switches} 1 0 {n_switches} {len(links)} A100\n")
-        f.write(' '.join(map(str, range(tor0, tor0 + n_switches))) + '\n')
         for a, b, bw, lat, err in links:
             f.write(f"{a} {b} {bw} {lat} {err}\n")
 
@@ -194,21 +160,19 @@ def run_sim(binary: Path, folder: Path, topo_src: Path, workload_src: Path,
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--binary', type=Path, default=ROOT / 'bin/SimAI_simulator')
-    ap.add_argument('--topo', type=Path, default=None, help='Path to topo.txt (2-tier, 3-tier, or custom)')
-    ap.add_argument('--fattree-k', type=int, default=None,
-                    help='Generate a 3-tier k-ary Fat-Tree (e.g. 4 for 16 hosts, 8 ToR, 8 Agg, 4 Core)')
+    ap.add_argument('--topo', type=Path, default=None, help='Path to a custom 2-tier topo.txt')
     ap.add_argument('--leaves', type=int, default=4, help='Leaves for generated 2-tier Leaf-Spine')
     ap.add_argument('--spines', type=int, default=4, help='Spines for generated 2-tier Leaf-Spine')
     ap.add_argument('--hosts-per-leaf', type=int, default=1, help='Hosts per leaf for generated Leaf-Spine')
     ap.add_argument('--workload', type=Path, default=None, help='Optional custom workload.txt')
-    ap.add_argument('--tp', type=int, default=None, help='TP group size for generated Ring-AllReduce workload')
+    ap.add_argument('--tp', type=int, default=2, help='TP group size for generated Ring-AllReduce workload')
     ap.add_argument('--msg-mb', type=int, default=32, help='Message size (MiB) for clean baseline run')
     ap.add_argument('--loss-rates', default='0.05,0.02,0.015,0.01,0.005',
                     help='Comma-separated target cable loss rates to tabulate')
     ap.add_argument('--margin', type=float, default=1.25, help='Safety multiplier on worst healthy |z_min|')
     ap.add_argument('--payload-bytes', type=int, default=1000, help='PACKET_PAYLOAD_SIZE in bytes')
     ap.add_argument('--verify-loss', type=float, default=None,
-                    help='Optional loss rate to inject on a Tier-1<->Tier-2 fabric link to verify calibration')
+                    help='Optional loss rate to inject on a Leaf<->Spine link to verify calibration')
     ap.add_argument('--threads', type=int, default=1)
     ap.add_argument('--timeout', type=int, default=600)
     ap.add_argument('--output', type=Path, default=Path('/tmp/ss-jsq2-calibration'))
@@ -221,17 +185,15 @@ def main():
     topo_path = args.topo
     if topo_path is None:
         topo_path = args.output / 'generated_topo.txt'
-        if args.fattree_k is not None:
-            generate_fattree_topo(topo_path, args.fattree_k)
-        else:
-            generate_leaf_spine_topo(topo_path, args.leaves, args.spines, args.hosts_per_leaf)
+        generate_leaf_spine_topo(topo_path, args.leaves, args.spines, args.hosts_per_leaf)
 
     n_hosts, n_switches, max_tier, tiers, fabric_link = parse_topo(topo_path)
-    tp = args.tp if args.tp is not None else (args.fattree_k if args.fattree_k is not None else 2)
+    if max_tier != 2:
+        sys.exit(f'ERROR: SpraySense only supports 2-tier Leaf-Spine topologies, {topo_path} has {max_tier} tier(s).')
     workload_path = args.workload
     if workload_path is None:
         workload_path = args.output / 'generated_workload.txt'
-        write_workload(workload_path, n_hosts, tp, args.msg_mb)
+        write_workload(workload_path, n_hosts, args.tp, args.msg_mb)
 
     tier_summary = ', '.join(f"T{t}={len(s)}" for t, s in sorted(tiers.items()))
     print(f"Calibrating SpraySense JSQ2 on {max_tier}-tier topology "
@@ -260,9 +222,9 @@ def main():
     if z_std >= 0.85:
         print("  NOTE: Fabric queues were mostly empty (c ~ 1.0), so JSQ2 behaved near RANDOM.")
     if k_paths <= 2:
-        print("  NOTE: Effective upstream fan-in k <= 2 (e.g. Fat-Tree k=4 has only 2 uplinks/ToR); "
+        print("  NOTE: Effective upstream fan-in k <= 2; "
               "retransmission inflation can mask losses against announced/k (Paper §5.4 / App. A). "
-              "Use >= 4 uplinks/ToR (e.g. --spines 4 or --fattree-k 8) for reliable localization.")
+              "Use >= 4 uplinks per leaf (e.g. --spines 4) for reliable localization.")
 
     rates = [float(x) for x in args.loss_rates.split(',') if x.strip()]
     retx_factor = (k_paths - 1.0) / k_paths if k_paths > 1 else 1.0
@@ -289,8 +251,6 @@ def main():
     print(f"  SS_MIN_PKTS_PER_PATH {pmin_by_rate[sample_p]}")
 
     if args.verify_loss is not None:
-        if fabric_link is None:
-            sys.exit('ERROR: Could not identify a fabric link for --verify-loss.')
         p = args.verify_loss
         p_eff = p * retx_factor
         pmin_ver = math.ceil(((s_rec + 2.0 * max(z_std, 0.25)) / p_eff) ** 2)
@@ -299,7 +259,7 @@ def main():
         ver_wl = args.output / 'verify_workload.txt'
         write_injected_topo(topo_path, ver_topo, fabric_link, p)
         if args.workload is None:
-            write_workload(ver_wl, n_hosts, tp, need_mb)
+            write_workload(ver_wl, n_hosts, args.tp, need_mb)
         else:
             shutil.copy2(args.workload, ver_wl)
         print(f"\nVerifying calibrated (s={s_rec:.2f}, Pmin={pmin_ver}) with {p*100:.2f}% loss on link {fabric_link}...")
